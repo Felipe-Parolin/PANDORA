@@ -59,6 +59,7 @@ class RentalInspectionSerializer(serializers.ModelSerializer):
     condition_label = serializers.CharField(source="get_condition_display", read_only=True)
     performed_by_name = serializers.CharField(source="performed_by.full_name", read_only=True)
     media_count = serializers.SerializerMethodField()
+    quote_status = serializers.CharField(source="quote.status", read_only=True)
     item_stage = serializers.SerializerMethodField()
 
     class Meta:
@@ -135,10 +136,7 @@ class RentalInspectionSerializer(serializers.ModelSerializer):
                 order = ServiceOrder.objects.select_for_update().filter(rental_inspection=inspection).first()
                 if not order:
                     raise serializers.ValidationError("O chamado de inspeção final não foi encontrado na manutenção.")
-                needs_repair = inspection.result == RentalInspection.Result.BLOCKED or inspection.condition in {
-                    RentalInspection.Condition.DAMAGED, RentalInspection.Condition.CRITICAL,
-                }
-                if needs_repair:
+                if inspection.needs_repair:
                     order.status = ServiceOrder.Status.IN_PROGRESS
                     order.technician = actor
                     order.priority = "CRÍTICA" if inspection.critical_impediment else "ALTA"

@@ -128,7 +128,10 @@ class GroqProvider(LLMProvider):
     def complete_json(self, system, user, *, max_tokens=1200, temperature=0.2):
         payload = {
             "model": self.config.model,
-            "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
+            "messages": [
+                {"role": "system", "content": f"{system}\nResponda com um objeto JSON válido."},
+                {"role": "user", "content": user},
+            ],
             "temperature": temperature,
             "max_tokens": max_tokens,
             "response_format": {"type": "json_object"},

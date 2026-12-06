@@ -55,7 +55,7 @@ test('locações: valor numérico, transporte, cliente e sobreposição do perí
 
 test('manutenção: prioridade, responsável e etapa mantêm o vínculo das ordens à locação', async t => {
   const { state } = mountView(t, 'MaintenanceView'); await flush()
-  state.orders = Array.from({ length: 12 }, (_, i) => ({ id: i+1, number: `OS-${i+1}`, maintenance_type: 'PRE_RENTAL', status: 'OPEN', priority: 'ALTA', equipment: i+1, equipment_name: 'Máquina', rental_quote_id: i+1, rental_quote_number: `ORC-${i+1}`, rental_customer_name: 'Cliente', technician: 1 }))
+  state.orders = Array.from({ length: 12 }, (_, i) => ({ id: i+1, number: `OS-${i+1}`, maintenance_type: 'PRE_RENTAL', status: 'OPEN', priority: 'ALTA', equipment: i+1, equipment_name: 'Máquina', rental_inspection: i+1, rental_quote_id: i+1, rental_quote_number: `ORC-${i+1}`, rental_customer_name: 'Cliente', technician: 1 }))
   state.priorityFilter = 'ALTA'; state.technicianFilter = '1'; state.ordering = 'number'; await flush()
   assert.equal(state.rentalGroupRows.length, 10)
   assert.equal(state.rentalGroupRows[0].orders[0].number, 'OS-1')
@@ -129,17 +129,15 @@ test('comercial: filtros não desmarcam destinatários ocultos nem liberam conta
   assert.deepEqual(state.filteredCampaigns.map(item => item.id), [1])
 })
 
-test('viagens e agenda: ordenação usa instantes, mantém sem data no fim e usa a lista completa', async t => {
-  const { state } = mountView(t, 'LogisticsView', { fetchAll: async url => ({ data: { results: url === '/transport-tasks/' ? Array.from({ length: 43 }, (_, i) => ({ id: i+1, leg: 'DELIVERY', status: 'PLANNED' })) : [] } }) }); await flush()
-  assert.equal(state.trips.length, 43)
-  state.trips = [{ id: 1, leg: 'DELIVERY', status: 'PLANNED', vehicle: 1, customer_name: 'B', scheduled_at: null }, { id: 2, leg: 'DELIVERY', status: 'PLANNED', vehicle: 1, customer_name: 'A', scheduled_at: '2026-11-03T12:00:00Z' }, { id: 3, leg: 'RETURN', status: 'PLANNED', vehicle: 2, customer_name: 'C' }]
-  state.tripLeg = 'DELIVERY'; state.tripVehicle = '1'; state.tripOrdering = '-scheduled'
-  assert.deepEqual(state.visibleTrips.map(item => item.id), [2, 1])
-  state.trips[0].driver = 9; state.trips[0].driver_name = 'Motorista do histórico'
-  assert.deepEqual(state.driverOptions.map(item => item.id), ['9'])
-  state.agendaRows = [...state.trips]; state.agendaOrdering = 'customer'
-  assert.deepEqual(state.visibleAgendaRows.map(item => item.customer_name), ['A', 'B', 'C'])
-  state.agendaStart = '2026-11-10'; state.agendaEnd = '2026-11-01'
-  await state.loadAgenda()
-  assert.match(state.error, /período válido/)
+test('logística: a página carrega os veículos do planejador sem buscar o catálogo de viagens', async t => {
+  const { state, calls } = mountView(t, 'LogisticsView', {
+    fetchAll: async url => {
+      assert.equal(url, '/vehicles/')
+      return { data: { results: [{ id: 12, plate: 'PDR0R21' }] } }
+    },
+  })
+  await flush()
+  assert.equal(state.vehicles[0].id, 12)
+  assert.equal(state.transportContext, null)
+  assert.equal(calls.length, 0)
 })

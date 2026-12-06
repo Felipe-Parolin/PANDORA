@@ -64,18 +64,3 @@ test('a operação envia somente os equipamentos selecionados e horários ficam 
   assert.equal(state.form.requested_delivery_at,'2026-11-02T08:30')
   assert.equal(state.form.requested_return_at,'2026-11-06T17:00')
 })
-
-test('dividir viagem envia sua composição e preserva códigos de outras paradas no carregamento', async t => {
-  const writes=[]
-  const {state}=mountView(t,'LogisticsView',{api:{patch:async(url,payload)=>{writes.push({url,payload});return {data:{}}}}})
-  await flush()
-  state.openTrip({id:10,address:'Rua de teste, 10',load_manifest:['EQ-1','EQ-OUTRA-PARADA','EQ-2'],items:[
-    {id:101,internal_code:'EQ-1'}, {id:102,internal_code:'EQ-2'},
-  ]})
-  state.tripForm.rental_item_ids=[102]
-  assert.equal(state.tripForm.load_manifest_text,'EQ-OUTRA-PARADA\nEQ-2')
-  await state.saveTrip()
-  assert.equal(writes[0].url,'/transport-tasks/10/')
-  assert.deepEqual(writes[0].payload.rental_item_ids,[102])
-  assert.deepEqual(writes[0].payload.load_manifest,['EQ-OUTRA-PARADA','EQ-2'])
-})

@@ -25,3 +25,7 @@ frontend/.env
 
 # frontend
 package-lock.json
+
+# Produção local
+api/staticfiles/
+.env.production

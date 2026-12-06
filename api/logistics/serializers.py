@@ -4,7 +4,8 @@ from rest_framework import serializers
 from django.db import models, transaction
 from datetime import timedelta
 
-from .models import TransportTask, Vehicle
+from .models import RoutePlan, TransportTask, Vehicle
+from .services import planning_items, split_task_items, task_items
 
 
 class VehicleSerializer(serializers.ModelSerializer):
@@ -38,14 +39,16 @@ class VehicleSerializer(serializers.ModelSerializer):
 class TransportTaskSerializer(serializers.ModelSerializer):
     address_cep = serializers.RegexField(r"^\d{8}$", required=False, allow_blank=True, max_length=8)
     items = serializers.SerializerMethodField()
+    planning_item_ids = serializers.SerializerMethodField()
     rental_item_ids = serializers.ListField(child=serializers.IntegerField(min_value=1), write_only=True, required=False, allow_empty=False)
 
     def get_items(self, obj):
-        from .services import task_items
         return [{"id": line.pk, "equipment": line.equipment_id, "equipment_name": line.equipment.name, "internal_code": line.equipment.internal_code, "start_date": line.start_date, "end_date": line.end_date, "stage": line.stage} for line in task_items(obj)]
 
+    def get_planning_item_ids(self, obj):
+        return [line.pk for line in planning_items(obj)] if obj.status == TransportTask.Status.PLANNED else []
+
     def validate_rental_item_ids(self, ids):
-        from .services import task_items
         allowed = {line.pk for line in task_items(self.instance)} if self.instance else set()
         if len(ids) != len(set(ids)) or not set(ids).issubset(allowed):
             raise serializers.ValidationError("Selecione apenas equipamentos desta viagem, sem repetições.")
@@ -53,26 +56,30 @@ class TransportTaskSerializer(serializers.ModelSerializer):
 
     @transaction.atomic
     def update(self, instance, validated_data):
-        from .services import task_items, ensure_transport_task
         from rentals.models import RentalQuote
         RentalQuote.objects.select_for_update().get(pk=instance.quote_id)
         instance = TransportTask.objects.select_for_update().get(pk=instance.pk)
         self.instance = instance
+        from accounts.models import User
+        vehicle = validated_data.get("vehicle", instance.vehicle)
+        driver = validated_data.get("driver", instance.driver)
+        if vehicle:
+            Vehicle.objects.select_for_update().get(pk=vehicle.pk)
+        if driver:
+            User.objects.select_for_update().get(pk=driver.pk)
         validated_data = self.validate(validated_data)
         if "rental_item_ids" in validated_data:
             self.validate_rental_item_ids(validated_data["rental_item_ids"])
         ids = validated_data.pop("rental_item_ids", None)
-        previous = list(task_items(instance)) if ids is not None else []
         task = super().update(instance, validated_data)
         if ids is not None:
-            selected = [line for line in previous if line.pk in ids]
-            task.items_scoped = True; task.save(update_fields=("items_scoped",))
-            task.rental_items.set(selected)
-            ensure_transport_task(task.quote, task.leg, self.context["request"].user, items=[line for line in previous if line.pk not in ids], exclude_merge_ids={task.pk})
+            split_task_items(task, set(ids), self.context["request"].user)
         return task
 
     quote_number = serializers.CharField(source="quote.number", read_only=True)
     quote_status = serializers.CharField(source="quote.status", read_only=True)
+    customer_id = serializers.IntegerField(source="quote.customer_id", read_only=True)
+    route_accepted_at = serializers.DateTimeField(source="route_plan.accepted_at", read_only=True, default=None)
     customer_name = serializers.CharField(source="quote.customer.name", read_only=True)
     vehicle_plate = serializers.CharField(source="vehicle.plate", read_only=True)
     driver_name = serializers.CharField(source="driver.full_name", read_only=True)
@@ -84,12 +91,23 @@ class TransportTaskSerializer(serializers.ModelSerializer):
         fields = "__all__"
         read_only_fields = (
             "quote", "leg", "status", "departed_at", "completed_at", "created_by", "created_at",
-            "latitude", "longitude", "geocoded_address", "rental_items", "items_scoped", "batch_date", "batch_key",
+            "latitude", "longitude", "geocoded_address", "route_plan", "rental_items", "items_scoped", "batch_date", "batch_key",
         )
 
     def validate(self, attrs):
+        if self.instance and self.instance.route_plan_id:
+            raise serializers.ValidationError("Cancele o roteiro publicado antes de editar esta parada.")
         if self.instance and self.instance.status != TransportTask.Status.PLANNED:
             raise serializers.ValidationError("Apenas viagens planejadas podem ser alteradas.")
+        if self.instance and self.instance.leg == TransportTask.Leg.DELIVERY:
+            fields = ("vehicle", "driver", "scheduled_at", "scheduled_end_at", "trip_reference")
+            if "rental_item_ids" in attrs or any(attrs.get(field) for field in fields):
+                available_ids = {line.pk for line in planning_items(self.instance)}
+                selected_ids = attrs.get("rental_item_ids", [line.pk for line in task_items(self.instance)])
+                if not selected_ids or not available_ids.issuperset(selected_ids):
+                    raise serializers.ValidationError({
+                        "rental_item_ids": "Selecione somente equipamentos liberados na inspeção pré-locação.",
+                    })
         vehicle = attrs.get("vehicle", getattr(self.instance, "vehicle", None))
         driver = attrs.get("driver", getattr(self.instance, "driver", None))
         if vehicle and vehicle.status != Vehicle.Status.AVAILABLE:
@@ -102,6 +120,12 @@ class TransportTaskSerializer(serializers.ModelSerializer):
             raise serializers.ValidationError({"vehicle": "Selecione um veículo para uma viagem agendada."})
         if scheduled_at and not driver:
             raise serializers.ValidationError({"driver": "Selecione um motorista para uma viagem agendada."})
+        if scheduled_at and vehicle and driver:
+            if RoutePlan.objects.filter(
+                models.Q(vehicle=vehicle) | models.Q(driver=driver), cancelled_at__isnull=True,
+                starts_at__lt=scheduled_end_at or scheduled_at + timedelta(hours=2), ends_at__gt=scheduled_at,
+            ).exists():
+                raise serializers.ValidationError({"schedule": "O veículo ou motorista já está reservado por um roteiro neste intervalo."})
         if vehicle and scheduled_at:
             conflicts = vehicle.transport_tasks.filter(status__in=(TransportTask.Status.PLANNED, TransportTask.Status.IN_TRANSIT)).exclude(pk=getattr(self.instance, "pk", None)).filter(scheduled_at__isnull=False).filter(
                 scheduled_at__lt=scheduled_end_at or scheduled_at + timedelta(hours=2)
@@ -127,7 +151,6 @@ class TransportTaskSerializer(serializers.ModelSerializer):
             raise serializers.ValidationError({"load_manifest": "Informe uma lista de códigos de equipamentos."})
         manifest = [code.strip().upper() for code in manifest if code.strip()]
         if self.instance and "rental_item_ids" in attrs and "load_manifest" not in attrs:
-            from .services import task_items
             removed = {line.equipment.internal_code.upper() for line in task_items(self.instance) if line.pk not in attrs["rental_item_ids"]}
             manifest = [code for code in manifest if code not in removed]
         if len(manifest) != len(set(manifest)):
@@ -142,7 +165,6 @@ class TransportTaskSerializer(serializers.ModelSerializer):
                     scheduled_at=scheduled_at,
                     leg=self.instance.leg,
                 ).exclude(pk=self.instance.pk)
-            from .services import task_items
             current_lines = list(task_items(self.instance))
             if "rental_item_ids" in attrs:
                 current_lines = [line for line in current_lines if line.pk in attrs["rental_item_ids"]]
@@ -154,3 +176,18 @@ class TransportTaskSerializer(serializers.ModelSerializer):
                 raise serializers.ValidationError({"load_manifest": f"Código(s) não pertencem às locações desta viagem: {', '.join(unknown)}."})
         attrs["load_manifest"] = manifest
         return attrs
+
+
+class RouteGeometrySerializer(serializers.Serializer):
+    points = serializers.ListField(
+        child=serializers.ListField(child=serializers.FloatField(), min_length=2, max_length=2),
+        min_length=2,
+        max_length=60,
+    )
+
+    def validate_points(self, points):
+        from .routing import valid_coordinates
+
+        if any(not valid_coordinates(latitude, longitude) for latitude, longitude in points):
+            raise serializers.ValidationError("Informe latitude e longitude válidas para cada parada.")
+        return points

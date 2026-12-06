@@ -20,7 +20,7 @@ const tabs = computed(() => [
 ])
 let request = 0, timer
 async function load(append = false, quiet = false) {
-  if (!auth.token) return
+  if (!auth.user) return
   const current = ++request, owner = auth.user?.id
   if (!quiet) loading.value = true
   error.value = ''
@@ -29,7 +29,7 @@ async function load(append = false, quiet = false) {
   else if (kinds[filter.value]) params.kind = filter.value
   try {
     const { data } = await api.get('/notifications/', { params })
-    if (current !== request || owner !== auth.user?.id || !auth.token) return
+    if (current !== request || owner !== auth.user?.id || !auth.user) return
     items.value = append ? [...items.value, ...data.results] : data.results
     unread.value = data.unread_count; counts.value = data.counts || {}; nextPage.value = data.next_page
   } catch {

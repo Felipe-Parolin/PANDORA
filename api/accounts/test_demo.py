@@ -8,7 +8,9 @@ from django.core.management import call_command
 from django.core.management.base import CommandError
 from django.db import connection
 from django.test import TestCase, override_settings
+from django.utils import timezone
 from rest_framework.test import APIClient
+from datetime import timedelta
 
 from accounts.models import User, AccessGroup
 from ai.models import AIConsultation, ManualChunk, UnfulfilledDemand
@@ -16,7 +18,7 @@ from assets.models import Equipment, EquipmentCategory, MediaAsset
 from commercial.models import Receivable, Payment, MarketingCampaign, PurchaseRecommendation
 from core.models import Notification
 from customers.models import Customer
-from logistics.models import TransportTask, Vehicle
+from logistics.models import RoutePlan, TransportTask, Vehicle
 from maintenance.models import ServiceOrder, MaintenancePlan
 from rentals.models import RentalQuote, RentalItem, RentalDocument
 
@@ -38,10 +40,10 @@ class DemoDataTests(TestCase):
             self.assertEqual((admin.password,admin.access_group_id,admin.full_name,admin.is_superuser),initial)
             self.assertNotIn('Only-for-demo-test-123',output.getvalue())
             self.assertGreaterEqual(Customer.objects.count(),18)
-            self.assertEqual(Equipment.objects.count(),30)
+            self.assertEqual(Equipment.objects.count(),35)
             self.assertEqual(EquipmentCategory.objects.count(),12)
-            self.assertEqual(Vehicle.objects.count(),12)
-            self.assertEqual(RentalQuote.objects.count(),26)
+            self.assertEqual(Vehicle.objects.count(),13)
+            self.assertEqual(RentalQuote.objects.count(),31)
             self.assertEqual(set(RentalQuote.objects.values_list('status',flat=True)),set(RentalQuote.Status.values))
             self.assertTrue(RentalItem.objects.filter(quote__number='ORC-CEN-007',stage='PENDING').exists())
             self.assertTrue(RentalItem.objects.filter(quote__number='ORC-CEN-008',stage='COMPLETED').exists())
@@ -62,19 +64,33 @@ class DemoDataTests(TestCase):
             for order in ServiceOrder.objects.all():order.full_clean()
             for task in TransportTask.objects.filter(items_scoped=True):self.assertTrue(task.rental_items.exists())
             client=APIClient();client.force_authenticate(admin)
+            day = timezone.localdate() + timedelta(days=1)
+            queue = client.get('/api/route-plans/queue/', {'date': day})
+            self.assertEqual(queue.status_code, 200, queue.data)
+            demo_stops = {stop['quote_number']: stop for stop in queue.data['stops'] if stop['quote_number'].startswith('ORC-LOG-')}
+            self.assertEqual(set(demo_stops), {'ORC-LOG-001', 'ORC-LOG-002', 'ORC-LOG-004'})
+            self.assertEqual(demo_stops['ORC-LOG-002']['leg'], TransportTask.Leg.RETURN)
+            route = RoutePlan.objects.get(stops__quote__number='ORC-LOG-005')
+            self.assertIsNone(route.accepted_at)
+            self.assertEqual(route.driver.email, 'logistica@pandora.local')
             for url in ['/api/dashboard/','/api/rental-quotes/','/api/transport-tasks/','/api/receivables/','/api/receivables/customers/','/api/purchase-recommendations/','/api/ai/consultations/']:
                 self.assertEqual(client.get(url).status_code,200,url)
             for payment in Payment.objects.all():self.assertEqual(client.get(f'/api/payments/{payment.pk}/receipt/').status_code,200)
             # Não desfaz edição, avanço de uma locação ou alteração de senha feita pelo testador.
             quote=RentalQuote.objects.get(number='ORC-CEN-006');quote.status='DRAFT';quote.save(update_fields=['status'])
             item=Equipment.objects.get(internal_code='EQ-007');item.name='Nome alterado no teste';item.save(update_fields=['name'])
-            models=[User,Customer,Equipment,EquipmentCategory,Vehicle,RentalQuote,RentalItem,ServiceOrder,MaintenancePlan,MediaAsset,Receivable,Payment,RentalDocument,AIConsultation,UnfulfilledDemand,Notification,MarketingCampaign,PurchaseRecommendation]
+            recommendation = PurchaseRecommendation.objects.filter(status=PurchaseRecommendation.Status.PENDING).first()
+            recommendation.rationale = 'Justificativa atualizada pelo teste'
+            recommendation.save(update_fields=['rationale'])
+            models=[User,Customer,Equipment,EquipmentCategory,Vehicle,RentalQuote,RentalItem,ServiceOrder,MaintenancePlan,MediaAsset,Receivable,Payment,RentalDocument,AIConsultation,UnfulfilledDemand,Notification,MarketingCampaign,PurchaseRecommendation,RoutePlan,TransportTask]
             before={model.__name__:model.objects.count() for model in models}
             call_command('seed_realistic_demo',password='Different-test-password',stdout=StringIO())
             after={model.__name__:model.objects.count() for model in models}
             self.assertEqual(before,after)
             quote.refresh_from_db();item.refresh_from_db();admin.refresh_from_db()
             self.assertEqual(quote.status,'DRAFT');self.assertEqual(item.name,'Nome alterado no teste');self.assertEqual(admin.password,initial[0])
+            recommendation.refresh_from_db()
+            self.assertEqual(recommendation.rationale, 'Justificativa atualizada pelo teste')
 
     @override_settings(DEBUG=False)
     def test_seed_refuses_non_development_database_without_writing(self):

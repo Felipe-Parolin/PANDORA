@@ -1,4 +1,5 @@
 <script setup>
+import EquipmentPhoto from '../components/EquipmentPhoto.vue'
 import { formatTaxId } from '../services/formatters'
 import { matchesSearch, sortRecords, dateValue } from '../services/listFilters'
 import { usePagination } from '../services/pagination'
@@ -595,7 +596,7 @@ async function saveLostDemand() {
       notes: lostForm.notes,
     })
     lostModal.value = false
-    notice.value = 'Pedido não atendido registrado. A IA vai considerá-lo na sugestão de aquisição de equipamentos.'
+    notice.value = 'Pedido não atendido registrado para a análise de compras.'
     loadCategories()
   } catch (e) { lostError.value = apiError(e) }
   finally { lostBusy.value = false }
@@ -759,13 +760,22 @@ function showLinkedQuote() {
     flowQuote.value = matched
   }
 }
+function showNewQuote() {
+  if (route.query.novo !== '1' || !can('rentals.manage')) return
+  open()
+  const query = { ...route.query }
+  delete query.novo
+  router.replace({ query })
+}
 watch(() => route.query.quote, showLinkedQuote)
+watch(() => route.query.novo, showNewQuote)
 onMounted(async () => {
   const requestedStatus = String(route.query.status || '')
   if (['PROPOSAL', 'APPROVED', 'ACTIVE', 'RETURNED', 'COMPLETED', 'CLOSED'].includes(requestedStatus)) statusFilter.value = requestedStatus
   if (route.query.quote) quoteSearch.value = String(route.query.quote)
   await load()
   showLinkedQuote()
+  showNewQuote()
 })
 
 const { page: quotePage, items: quoteRows } = usePagination(filteredQuotes, [statusFilter, quoteSearch, quoteCustomer, quoteTransport, quoteFrom, quoteTo, quoteOrdering])
@@ -805,7 +815,7 @@ onBeforeUnmount(() => { for (const leg of ['delivery','return']) clearTimeout(au
           <div v-if="!datesValid" class="quote-picker-placeholder">Informe as datas para consultar os equipamentos.</div>
           <div v-else-if="showList && availabilityLoading" class="quote-picker-placeholder"><Clock3 :size="18" />Consultando disponibilidade...</div>
           <div v-else-if="!showList && categoryLoading && !categorySummary.length" class="quote-picker-placeholder"><Clock3 :size="18" />Carregando categorias...</div>
-          <template v-else-if="showList && availabilityChecked"><div v-if="selectedCategory && !equipmentSearch.trim()" class="category-breadcrumb"><button type="button" class="btn secondary" @click="clearCategory">← Categorias</button><strong>{{ selectedCategory.name }}</strong></div><div class="quote-stock-count"><CheckCircle2 :size="16" />{{ availableEquipment.length }} disponível(is) no período</div><div v-if="visibleAvailable.length" class="quote-picker-layout"><div class="equipment-picker quote-editor-picker"><button v-for="item in visibleAvailable" :key="item.id" type="button" :aria-pressed="form.items.some(line => line.equipment_id === item.id)" :class="{ selected: form.items.some(line => line.equipment_id === item.id) }" @click="toggle(item)"><span class="select-check"><Check :size="15" /></span><img v-if="item.photo_url" class="quote-equipment-photo" :src="item.photo_url" :alt="item.name" loading="lazy"/><span v-else class="quote-equipment-placeholder"><PackageCheck :size="19"/></span><div><strong>{{ item.name }}</strong><small>{{ item.internal_code }} · {{ item.category_name }}</small></div><b>{{ money(item.daily_rate) }}<small>/dia</small></b></button></div></div><p v-else class="quote-picker-placeholder">Nenhum equipamento encontrado. Tente outra busca ou período.</p><div v-if="availabilityNext" class="availability-load-more"><small>Exibindo {{ availableEquipment.length + blockedEquipment.length }} de {{ availabilityCount }} equipamentos.</small><button type="button" class="btn secondary" :disabled="availabilityLoading" @click="loadAvailability(true)">{{ availabilityLoading ? 'Carregando...' : 'Carregar mais equipamentos' }}</button></div><details v-if="visibleBlocked.length" class="blocked-equipment"><summary><AlertCircle :size="17" />{{ visibleBlocked.length }} indisponível(is) neste período</summary><article v-for="item in visibleBlocked" :key="item.equipment.id"><div><strong>{{ item.equipment.internal_code }} · {{ item.equipment.name }}</strong><span>{{ item.reason }}</span></div></article></details><button v-if="can('rentals.manage')" type="button" class="lost-demand-link" @click="openLostDemand()">O cliente quer algo que não temos ou que está indisponível? Registrar pedido</button></template>
+          <template v-else-if="showList && availabilityChecked"><div v-if="selectedCategory && !equipmentSearch.trim()" class="category-breadcrumb"><button type="button" class="btn secondary" @click="clearCategory">← Categorias</button><strong>{{ selectedCategory.name }}</strong></div><div class="quote-stock-count"><CheckCircle2 :size="16" />{{ availableEquipment.length }} disponível(is) no período</div><div v-if="visibleAvailable.length" class="quote-picker-layout"><div class="equipment-picker quote-editor-picker"><button v-for="item in visibleAvailable" :key="item.id" type="button" :aria-pressed="form.items.some(line => line.equipment_id === item.id)" :class="{ selected: form.items.some(line => line.equipment_id === item.id) }" @click="toggle(item)"><span class="select-check"><Check :size="15" /></span><EquipmentPhoto :source="item.photo_url" /><div><strong>{{ item.name }}</strong><small>{{ item.internal_code }} · {{ item.category_name }}</small></div><b>{{ money(item.daily_rate) }}<small>/dia</small></b></button></div></div><p v-else class="quote-picker-placeholder">Nenhum equipamento encontrado. Tente outra busca ou período.</p><div v-if="availabilityNext" class="availability-load-more"><small>Exibindo {{ availableEquipment.length + blockedEquipment.length }} de {{ availabilityCount }} equipamentos.</small><button type="button" class="btn secondary" :disabled="availabilityLoading" @click="loadAvailability(true)">{{ availabilityLoading ? 'Carregando...' : 'Carregar mais equipamentos' }}</button></div><details v-if="visibleBlocked.length" class="blocked-equipment"><summary><AlertCircle :size="17" />{{ visibleBlocked.length }} indisponível(is) neste período</summary><article v-for="item in visibleBlocked" :key="item.equipment.id"><div><strong>{{ item.equipment.internal_code }} · {{ item.equipment.name }}</strong><span>{{ item.reason }}</span></div></article></details><button v-if="can('rentals.manage')" type="button" class="lost-demand-link" @click="openLostDemand()">O cliente quer algo que não temos ou que está indisponível? Registrar pedido</button></template>
           <template v-else><p class="quote-picker-placeholder" style="margin:8px 0 0">Escolha uma categoria para ver os equipamentos disponíveis, ou digite na busca para procurar em todas.</p><div class="category-grid"><button v-for="category in categorySummary" :key="category.id" type="button" class="category-card" :disabled="!category.available" @click="chooseCategory(category)"><strong>{{ category.name }}</strong><span class="badge-count" :class="{ none: !category.available }">{{ category.available }} de {{ category.total }} disponível(is)</span><small v-if="category.min_daily_rate !== null">{{ Number(category.min_daily_rate) === Number(category.max_daily_rate) ? money(category.min_daily_rate) : `${money(category.min_daily_rate)} a ${money(category.max_daily_rate)}` }} /dia</small></button></div><button v-if="can('rentals.manage')" type="button" class="lost-demand-link" @click="openLostDemand()">O cliente pediu algo que não aparece aqui? Registrar pedido não atendido</button></template>
         </section>
 

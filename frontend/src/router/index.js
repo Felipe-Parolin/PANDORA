@@ -1,52 +1,47 @@
 import { createRouter, createWebHistory } from 'vue-router'
-import { auth, canAny, logout, refreshCurrentUser } from '../services/api'
-import LoginView from '../views/LoginView.vue'
+import { auth, canAny, refreshCurrentUser } from '../services/api'
 import AppShell from '../components/AppShell.vue'
-import DashboardView from '../views/DashboardView.vue'
-import PeopleView from '../views/PeopleView.vue'
-import EquipmentView from '../views/EquipmentView.vue'
-import MaintenanceView from '../views/MaintenanceView.vue'
-import RentalsView from '../views/RentalsView.vue'
-import LogisticsView from '../views/LogisticsView.vue'
-import VehiclesView from '../views/VehiclesView.vue'
-import CommercialView from '../views/CommercialView.vue'
-import AssistantView from '../views/AssistantView.vue'
+import { modules } from './navigation'
+import { internalPath } from './redirect'
 
 const router = createRouter({
   history: createWebHistory(),
   routes: [
-    { path: '/login', component: LoginView, meta: { public: true } },
+    { path: '/login', name: 'login', component: () => import('../views/LoginView.vue'), meta: { public: true, title: 'Entrar' } },
     {
-      path: '/', component: AppShell, children: [
-        { path: '', name: 'dashboard', component: DashboardView, meta: { permission: 'dashboard.view' } },
-        { path: 'pessoas', name: 'people', component: PeopleView, meta: { permission: ['customers.view', 'accounts.users.view', 'accounts.groups.manage'] } },
-        { path: 'equipamentos', name: 'equipment', component: EquipmentView, meta: { permission: 'assets.view' } },
-        { path: 'manutencao', name: 'maintenance', component: MaintenanceView, meta: { permission: 'maintenance.view' } },
-        { path: 'locacoes', name: 'rentals', component: RentalsView, meta: { permission: 'rentals.view' } },
-        { path: 'veiculos', name: 'vehicles', component: VehiclesView, meta: { permission: 'logistics.view' } },
-        { path: 'transporte', name: 'logistics', component: LogisticsView, meta: { permission: 'logistics.view' } },
-        { path: 'comercial', name: 'commercial', component: CommercialView, meta: { permission: ['rentals.view', 'assets.view', 'customers.view', 'commercial.receivables.view'] } },
-        { path: 'assistente', name: 'assistant', component: AssistantView, meta: { permission: 'ai.assist' } },
+      path: '/',
+      component: AppShell,
+      children: [
+        ...modules.map(({ path, name, label, permission, component }) => ({
+          path, name, component, meta: { title: label, permission },
+        })),
+        { path: ':pathMatch(.*)*', name: 'not-found', component: () => import('../views/NotFoundView.vue'), meta: { title: 'Página não encontrada' } },
       ],
     },
   ],
 })
 
 router.beforeEach(async (to) => {
-  if (!to.meta.public && !auth.token) return '/login'
-  if (to.path === '/login' && auth.token) return '/'
-  if (!to.meta.public) {
-    try { await refreshCurrentUser() }
-    catch { return auth.token ? false : '/login' }
+  try {
+    if (!to.meta.public || !auth.checked) await refreshCurrentUser()
+  } catch {
+    if (!auth.user && !to.meta.public) return { name: 'login', query: { next: to.fullPath } }
   }
+
+  if (to.meta.public) {
+    if (auth.user && modules.some(item => canAny(item.permission))) return internalPath(to.query.next)
+    return
+  }
+
+  if (!auth.user) return { name: 'login', query: { next: to.fullPath } }
   if (to.meta.permission && !canAny(to.meta.permission)) {
-    const fallback = [
-      ['dashboard.view', '/'], [['customers.view', 'accounts.users.view', 'accounts.groups.manage'], '/pessoas'], ['assets.view', '/equipamentos'],
-      ['maintenance.view', '/manutencao'], ['rentals.view', '/locacoes'], ['logistics.view', '/transporte'], [['commercial.receivables.view', 'customers.view', 'assets.view'], '/comercial'], ['ai.assist', '/assistente'],
-    ].find(([permission]) => canAny(permission))
-    if (!fallback) { logout(); return '/login' }
-    return fallback[1]
+    const fallback = modules.find(item => canAny(item.permission))
+    return fallback ? { name: fallback.name } : { name: 'login' }
   }
+})
+
+router.afterEach(to => {
+  document.title = to.meta.title ? `${to.meta.title} · PANDORA` : 'PANDORA'
 })
 
 export default router

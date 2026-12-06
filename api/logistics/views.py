@@ -3,20 +3,34 @@ from django.db.models import Q
 from django.utils import timezone
 from rest_framework import status
 from rest_framework.decorators import action
-from rest_framework.exceptions import ValidationError
+from rest_framework.exceptions import PermissionDenied, ValidationError
 from rest_framework.mixins import ListModelMixin, RetrieveModelMixin, UpdateModelMixin
 from rest_framework.response import Response
+from rest_framework.throttling import ScopedRateThrottle
+from rest_framework.views import APIView
 from rest_framework.viewsets import GenericViewSet, ModelViewSet
 
 from accounts.permissions import ACLPermission
 from core.models import AuditLog
-from maintenance.models import ServiceOrder
-from rentals.models import RentalInspection, RentalQuote
+from rentals.models import RentalQuote
 from rentals.services import availability_reason
 
-from .services import task_items
 from .models import TransportTask, Vehicle
-from .serializers import TransportTaskSerializer, VehicleSerializer
+from .routing import road_geometry
+from .serializers import RouteGeometrySerializer, TransportTaskSerializer, VehicleSerializer
+from .services import cargo_profile, planning_items, prefetch_delivery_releases, task_items
+
+
+class RouteGeometryView(APIView):
+    permission_classes = [ACLPermission]
+    acl_manage = "logistics.view"
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = "route"
+
+    def post(self, request):
+        serializer = RouteGeometrySerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        return Response({"coordinates": road_geometry(serializer.validated_data["points"])})
 
 
 class VehicleViewSet(ModelViewSet):
@@ -33,7 +47,9 @@ class VehicleViewSet(ModelViewSet):
 
 
 class TransportTaskViewSet(ListModelMixin, RetrieveModelMixin, UpdateModelMixin, GenericViewSet):
-    queryset = TransportTask.objects.select_related("quote__customer", "vehicle", "driver", "created_by").prefetch_related("rental_items__equipment", "quote__items__equipment")
+    queryset = TransportTask.objects.select_related(
+        "quote__customer", "vehicle", "driver", "created_by", "route_plan",
+    ).prefetch_related("rental_items__equipment", "quote__items__equipment", prefetch_delivery_releases())
     serializer_class = TransportTaskSerializer
     permission_classes = [ACLPermission]
     acl_view = "logistics.view"
@@ -119,10 +135,17 @@ class TransportTaskViewSet(ListModelMixin, RetrieveModelMixin, UpdateModelMixin,
         task = self.get_object()
         quote = task.quote
         can_view_customer_phone = request.user.has_acl("customers.view") or request.user.has_acl("customers.manage")
-        grouped_tasks = TransportTask.objects.filter(
-            trip_reference=task.trip_reference, vehicle=task.vehicle, driver=task.driver,
-            scheduled_at=task.scheduled_at, leg=task.leg,
-        ).select_related("quote__customer").order_by("load_sequence", "scheduled_at", "pk") if task.trip_reference else TransportTask.objects.filter(pk=task.pk)
+        if task.route_plan_id:
+            same_trip = task.route_plan.stops.exclude(status=TransportTask.Status.CANCELLED)
+        elif task.trip_reference:
+            same_trip = TransportTask.objects.filter(
+                trip_reference=task.trip_reference, vehicle=task.vehicle, driver=task.driver,
+                scheduled_at=task.scheduled_at, leg=task.leg,
+            )
+        else:
+            same_trip = TransportTask.objects.filter(pk=task.pk)
+        grouped_tasks = list(same_trip.select_related("quote__customer").order_by("load_sequence", "scheduled_at", "pk"))
+        operation_label = "Entregas e coletas" if len({stop.leg for stop in grouped_tasks}) > 1 else task.get_leg_display()
         buffer = BytesIO()
         doc = SimpleDocTemplate(buffer, pagesize=A4, rightMargin=16*mm, leftMargin=16*mm, topMargin=14*mm, bottomMargin=14*mm)
         styles = getSampleStyleSheet()
@@ -130,7 +153,7 @@ class TransportTaskViewSet(ListModelMixin, RetrieveModelMixin, UpdateModelMixin,
         story = [Paragraph("MAZZI DEPÓSITO E MATERIAIS DE CONSTRUÇÃO", styles["Company"]),
                  Paragraph("ORDEM DE CARREGAMENTO", styles["Heading1"]), Spacer(1, 5*mm)]
         details = [
-            ["Ordem", f"TR-{task.pk:06d}", "Operação", task.get_leg_display()],
+            ["Ordem", f"TR-{task.pk:06d}", "Operação", operation_label],
             ["Data/hora", task.scheduled_at.strftime("%d/%m/%Y %H:%M") if task.scheduled_at else "Não agendada", "Viagem", task.trip_reference or "—"],
             ["Veículo", str(task.vehicle) if task.vehicle else "Não definido", "Placa", task.vehicle.plate if task.vehicle else "—"],
             ["Motorista", task.driver.full_name if task.driver else "Não definido", "Situação", task.get_status_display()],
@@ -164,7 +187,7 @@ class TransportTaskViewSet(ListModelMixin, RetrieveModelMixin, UpdateModelMixin,
                 sequence += 1
         items_table = Table(rows, repeatRows=1, colWidths=[10*mm, 32*mm, 20*mm, 76*mm, 10*mm, 24*mm])
         items_table.setStyle(TableStyle([("BACKGROUND", (0,0), (-1,0), colors.HexColor("#243447")), ("TEXTCOLOR", (0,0), (-1,0), colors.white), ("GRID", (0,0), (-1,-1), .4, colors.grey), ("FONTSIZE", (0,0), (-1,-1), 8), ("VALIGN", (0,0), (-1,-1), "MIDDLE"), ("ROWBACKGROUNDS", (0,1), (-1,-1), [colors.white, colors.whitesmoke])]))
-        stop_summary = "<br/>".join(escape(f"{stop.load_sequence}. {stop.quote.customer.name} · {stop.address}" + (f" · {stop.quote.customer.phone}" if can_view_customer_phone and stop.quote.customer.phone else "")) for stop in grouped_tasks)
+        stop_summary = "<br/>".join(escape(f"{stop.load_sequence}. {stop.get_leg_display()} · {stop.quote.customer.name} · {stop.address}" + (f" · {stop.quote.customer.phone}" if can_view_customer_phone and stop.quote.customer.phone else "")) for stop in grouped_tasks)
         story += [items_table, Spacer(1, 8*mm), Paragraph("Paradas desta viagem", styles["Heading2"]), Paragraph(stop_summary or "—", styles["BodyText"]), Spacer(1, 4*mm), Paragraph("Período da locação: " + quote.start_date.strftime("%d/%m/%Y") + " a " + quote.end_date.strftime("%d/%m/%Y"), styles["BodyText"]), Spacer(1, 3*mm), Paragraph("Observações: " + escape(task.notes or quote.notes or "—"), styles["BodyText"]), Spacer(1, 16*mm),
                   Paragraph("Responsável pela conferência: __________________________________________", styles["BodyText"]), Spacer(1, 10*mm),
                   Paragraph("Assinatura: __________________________________________________________", styles["BodyText"])]
@@ -174,11 +197,22 @@ class TransportTaskViewSet(ListModelMixin, RetrieveModelMixin, UpdateModelMixin,
         response["Content-Disposition"] = f'inline; filename="ordem-carregamento-{task.pk}.pdf"'
         return response
 
+    def check_trip_operator(self, task, user):
+        if task.route_plan_id:
+            if task.driver_id != user.pk and not user.has_acl("logistics.manage"):
+                raise PermissionDenied("Esta parada pertence a outro motorista.")
+            if task.route_plan.accepted_at is None:
+                raise ValidationError({"detail": "O motorista precisa aceitar o roteiro antes da saída."})
+        elif not user.has_acl("logistics.manage"):
+            raise PermissionDenied("Somente a logística pode operar viagens avulsas.")
+
     @transaction.atomic
-    @action(detail=True, methods=["post"])
+    @action(detail=True, methods=["post"], acl_manage=("logistics.view", "logistics.manage"))
     def start(self, request, pk=None):
         snapshot = self.get_object()
         def task_group(task):
+            if task.route_plan_id:
+                return task.route_plan.stops.exclude(status=TransportTask.Status.CANCELLED)
             return TransportTask.objects.filter(
                 trip_reference=task.trip_reference, vehicle_id=task.vehicle_id, driver_id=task.driver_id,
                 scheduled_at=task.scheduled_at, leg=task.leg, status__in=("PLANNED", "IN_TRANSIT"),
@@ -187,8 +221,13 @@ class TransportTaskViewSet(ListModelMixin, RetrieveModelMixin, UpdateModelMixin,
         # A prorrogação e o planejamento também bloqueiam primeiro a locação.
         locked_quotes = {quote.pk: quote for quote in RentalQuote.objects.select_for_update().filter(pk__in=quote_ids).order_by("pk")}
         task = TransportTask.objects.select_for_update().get(pk=snapshot.pk)
+        self.check_trip_operator(task, request.user)
         if task.status != TransportTask.Status.PLANNED:
             raise ValidationError({"status": "Somente viagens planejadas podem ser iniciadas."})
+        if task.route_plan_id and task.route_plan.stops.filter(
+            load_sequence__lt=task.load_sequence,
+        ).exclude(status__in=(TransportTask.Status.COMPLETED, TransportTask.Status.CANCELLED)).exists():
+            raise ValidationError({"status": "Conclua a parada anterior antes de iniciar a próxima."})
         if not task.vehicle_id or not task.driver_id or not task.scheduled_at:
             raise ValidationError("Defina veículo, motorista e horário antes da saída.")
         vehicle = Vehicle.objects.select_for_update().get(pk=task.vehicle_id)
@@ -203,8 +242,8 @@ class TransportTaskViewSet(ListModelMixin, RetrieveModelMixin, UpdateModelMixin,
             raise ValidationError({"driver": "O motorista precisa estar ativo."})
         from datetime import timedelta
         from django.db.models import Q
-        start_at = task.scheduled_at
-        end_at = task.scheduled_end_at or (start_at + timedelta(hours=2))
+        start_at = task.route_plan.starts_at if task.route_plan_id else task.scheduled_at
+        end_at = task.route_plan.ends_at if task.route_plan_id else task.scheduled_end_at or (start_at + timedelta(hours=2))
         overlap = Q(scheduled_end_at__gt=start_at) | Q(scheduled_end_at__isnull=True, scheduled_at__gt=start_at - timedelta(hours=2))
         vehicle_conflicts = TransportTask.objects.select_for_update().filter(
             vehicle=vehicle, status__in=(TransportTask.Status.PLANNED, TransportTask.Status.IN_TRANSIT),
@@ -218,26 +257,52 @@ class TransportTaskViewSet(ListModelMixin, RetrieveModelMixin, UpdateModelMixin,
         driver_conflict = driver_conflicts.exists()
         if vehicle_conflict or driver_conflict:
             raise ValidationError({"schedule": "Veículo ou motorista possui outra viagem em horário incompatível."})
-        group_tasks = list(grouped.select_related("quote__customer").prefetch_related("quote__items__equipment", "rental_items__equipment"))
+        group_tasks = list(grouped.select_related("quote__customer").prefetch_related(
+            "quote__items__equipment", "rental_items__equipment", prefetch_delivery_releases(),
+        ).order_by("load_sequence", "pk"))
         if not group_tasks:
             group_tasks = [task]
-        group_quotes = [locked_quotes[item.quote_id] for item in group_tasks]
-        from .services import task_items
         from assets.models import Equipment
         equipment_ids = {line.equipment_id for stop in group_tasks for line in task_items(stop)}
-        list(Equipment.objects.select_for_update().filter(pk__in=equipment_ids).order_by("pk"))
-        lines_by_id = {}
-        for group_task, group_quote in zip(group_tasks, group_quotes):
+        locked_equipment = {
+            equipment.pk: equipment
+            for equipment in Equipment.objects.select_for_update().filter(pk__in=equipment_ids).order_by("pk")
+        }
+        if not vehicle.capacity_kg:
+            raise ValidationError({"vehicle": "Cadastre a capacidade de carga do veículo antes de iniciar a viagem."})
+        without_weight = [
+            equipment.internal_code for equipment in locked_equipment.values()
+            if equipment.estimated_weight_kg is None or equipment.estimated_weight_kg <= 0
+        ]
+        if without_weight:
+            raise ValidationError({"load": f"Informe um peso estimado positivo para: {', '.join(without_weight)}."})
+        if task.route_plan_id:
+            _, peak, _ = cargo_profile([
+                (stop.leg, sum(locked_equipment[line.equipment_id].estimated_weight_kg for line in task_items(stop)))
+                for stop in group_tasks
+            ])
+            first_departure = all(stop.status == TransportTask.Status.PLANNED for stop in group_tasks)
+            operational_tasks = [stop for stop in group_tasks if stop.pk == task.pk or (
+                first_departure and stop.leg == TransportTask.Leg.DELIVERY
+            )]
+        else:
+            distinct_items = {line.pk: line for stop in group_tasks for line in task_items(stop)}
+            peak = sum(locked_equipment[line.equipment_id].estimated_weight_kg for line in distinct_items.values())
+            operational_tasks = group_tasks
+        if peak > vehicle.capacity_kg:
+            raise ValidationError({"load": f"O pico de carga de {peak} kg excede a capacidade de {vehicle.capacity_kg} kg do veículo."})
+
+        for group_task in operational_tasks:
+            group_quote = locked_quotes[group_task.quote_id]
             selected = list(task_items(group_task))
-            stages = {"PENDING"} if task.leg == "DELIVERY" else {"DELIVERED"}
-            allowed_statuses = {"APPROVED", "ACTIVE"} if task.leg == "DELIVERY" else {"ACTIVE"}
+            delivery = group_task.leg == TransportTask.Leg.DELIVERY
+            stages = {"PENDING"} if delivery else {"DELIVERED"}
+            allowed_statuses = {"APPROVED", "ACTIVE"} if delivery else {"ACTIVE"}
             if not selected or group_quote.status not in allowed_statuses or any(line.stage not in stages for line in selected):
                 raise ValidationError({"quote": "Uma das viagens contém equipamentos fora da etapa operacional correta."})
-            lines_by_id.update({line.pk: line for line in selected})
-            if task.leg == "DELIVERY":
+            if delivery:
                 ids = [line.equipment_id for line in selected]
-                inspections = list(group_quote.inspections.filter(inspection_type="PRE_RENTAL", equipment_id__in=ids))
-                if len(inspections) != len(selected) or any(inspection.result not in {"APPROVED", "APPROVED_WITH_NOTES"} or inspection.critical_impediment or not ServiceOrder.objects.filter(rental_inspection=inspection, status="COMPLETED", released=True).exists() for inspection in inspections):
+                if len(planning_items(group_task, selected)) != len(selected):
                     raise ValidationError({"inspections": f"A viagem de {group_quote.number} possui itens sem liberação técnica."})
                 conflicts = {line.equipment.internal_code: reason for line in selected if (reason := availability_reason(line.equipment, line.start_date, line.end_date, group_quote))}
                 from rentals.models import RentalItem
@@ -245,16 +310,7 @@ class TransportTaskViewSet(ListModelMixin, RetrieveModelMixin, UpdateModelMixin,
                     raise ValidationError({"availability": "Um equipamento ainda não retornou de outra locação."})
                 if conflicts:
                     raise ValidationError({"availability": conflicts})
-        lines = list(lines_by_id.values())
-        if vehicle.capacity_kg is None:
-            raise ValidationError({"vehicle": "Cadastre a capacidade de carga do veículo antes de iniciar a viagem."})
-        missing_weights = [line.equipment.internal_code for line in lines if line.equipment.estimated_weight_kg is None]
-        if missing_weights:
-            raise ValidationError({"load": f"Informe o peso estimado (kg) dos equipamentos: {', '.join(missing_weights)}."})
-        total_weight = sum((line.equipment.estimated_weight_kg for line in lines), 0)
-        if total_weight > vehicle.capacity_kg:
-            raise ValidationError({"load": f"Carga agrupada estimada de {total_weight} kg excede a capacidade de {vehicle.capacity_kg} kg do veículo."})
-        quote = next(item for item in group_quotes if item.pk == task.quote_id)
+        quote = locked_quotes[task.quote_id]
         task.status = TransportTask.Status.IN_TRANSIT
         task.departed_at = timezone.now()
         task.save(update_fields=("status", "departed_at"))
@@ -262,9 +318,10 @@ class TransportTaskViewSet(ListModelMixin, RetrieveModelMixin, UpdateModelMixin,
         return Response(self.get_serializer(task).data)
 
     @transaction.atomic
-    @action(detail=True, methods=["post"])
+    @action(detail=True, methods=["post"], acl_manage=("logistics.view", "logistics.manage"))
     def complete(self, request, pk=None):
         task = TransportTask.objects.select_for_update().get(pk=self.get_object().pk)
+        self.check_trip_operator(task, request.user)
         if task.status != TransportTask.Status.IN_TRANSIT:
             raise ValidationError({"status": "Somente viagens em transporte podem ser concluídas."})
         task.status = TransportTask.Status.COMPLETED

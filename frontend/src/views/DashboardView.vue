@@ -1,13 +1,12 @@
 <script setup>
-import { transportStatusLabel, formatPercent } from '../services/formatters'
+import { transportStatusLabel, formatPercent, formatDate, rentalStatusLabel } from '../services/formatters'
 import { usePagination } from '../services/pagination'
 import { computed, onMounted, ref } from 'vue'
 import {
-  ArrowUpRight, CalendarClock, CircleDollarSign, ClipboardCheck, PackageCheck,
-  Plus, Wrench, UsersRound, Truck, AlertTriangle, Clock3, PackageOpen,
-  ClipboardList, CalendarDays, CheckCircle2, RefreshCw
+  ArrowUpRight, CircleDollarSign, ClipboardCheck, PackageCheck,
+  Plus, Wrench, Truck, AlertTriangle, Clock3, ClipboardList, RefreshCw
 } from 'lucide-vue-next'
-import { api, can, money, shortDate } from '../services/api'
+import { api, can, money } from '../services/api'
 import DashboardTransportMap from '../components/DashboardTransportMap.vue'
 import StatusBadge from '../components/StatusBadge.vue'
 
@@ -15,7 +14,6 @@ const data = ref({ recent_quotes: [] })
 const loading = ref(true)
 const chartVersion = ref(0)
 const error = ref('')
-const quoteStatus = { DRAFT: 'Rascunho', SENT: 'Enviado', APPROVED: 'Aprovado / reservado', ACTIVE: 'Em locação', RETURNED: 'Devolvido', COMPLETED: 'Concluído', CANCELLED: 'Cancelado', EXPIRED: 'Expirado' }
 const cards = computed(() => data.value ? [
   { label: 'Equipamentos cadastrados', value: data.value.equipment, note: `${data.value.available_equipment || 0} disponíveis`, icon: PackageCheck, tone: 'tone-fleet', to: '/equipamentos', permission: 'assets.view' },
   { label: 'Locações em andamento', value: data.value.rentals_in_progress || 0, note: `${data.value.overdue_rentals || 0} locação(ões) atrasada(s)`, icon: ClipboardList, tone: 'tone-rentals', to: { path: '/locacoes', query: { status: 'ACTIVE' } }, permission: 'rentals.view' },
@@ -40,7 +38,7 @@ async function load() {
   catch (e) { error.value = e?.response?.data?.detail || 'Não foi possível carregar os indicadores.' }
   finally { loading.value = false }
 }
-function agendaDate(value) { return value ? new Date(value).toLocaleString('pt-BR', { weekday: 'short', day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' }) : 'Horário a definir' }
+function agendaDate(value) { return value ? new Date(value).toLocaleString('pt-BR', { weekday: 'short', day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit', timeZone: 'America/Sao_Paulo' }) : 'Horário a definir' }
 onMounted(load)
 
 const { page: recentPage, items: recentRows } = usePagination(computed(() => data.value.recent_quotes || []), [])
@@ -48,7 +46,7 @@ const { page: recentPage, items: recentRows } = usePagination(computed(() => dat
 
 <template>
   <div class="page dashboard-page" :aria-busy="loading">
-    <header class="page-heading"><div><span class="eyebrow">CENTRAL OPERACIONAL</span><h1>Painel de controle</h1><p>Visão rápida das locações, da manutenção e da logística da Mazzi.</p></div><div class="page-heading-actions"><button class="btn secondary" :disabled="loading" @click="load"><RefreshCw :size="18" :class="{ spinning: loading }" /> Atualizar dados</button><router-link v-if="can('rentals.manage')" to="/locacoes" class="btn primary"><Plus :size="18"/> Novo orçamento</router-link></div></header>
+    <header class="page-heading"><div><span class="eyebrow">CENTRAL OPERACIONAL</span><h1>Painel de controle</h1><p>Visão rápida das locações, da manutenção e da logística da Mazzi.</p></div><div class="page-heading-actions"><button class="btn secondary" :disabled="loading" @click="load"><RefreshCw :size="18" :class="{ spinning: loading }" /> Atualizar dados</button><router-link v-if="can('rentals.manage')" :to="{ name: 'rentals', query: { novo: '1' } }" class="btn primary"><Plus :size="18"/> Novo orçamento</router-link></div></header>
     <GeneralError v-if="error" :message="error" @close="error = ''" />
     <span v-if="loading" class="sr-only" role="status">Atualizando indicadores operacionais...</span>
     <template v-if="data">
@@ -64,8 +62,8 @@ const { page: recentPage, items: recentRows } = usePagination(computed(() => dat
         <article v-if="can('assets.view')" class="panel availability-panel"><header><div><span class="eyebrow">FROTA</span><h2>Disponibilidade</h2></div><PackageCheck :size="22"/></header><div :key="chartVersion" class="fleet-bars" aria-label="Distribuição da frota"><div v-for="(bar, index) in fleetBars" :key="bar.status" class="fleet-bar-row"><div class="fleet-bar-label"><span>{{ bar.label }}</span><strong>{{ bar.count }}</strong></div><div class="fleet-bar-track" role="progressbar" :aria-label="bar.label" :aria-valuenow="bar.count" :aria-valuemax="Math.max(Number(data.equipment || 0), 1)" aria-valuemin="0"><div class="fleet-bar-fill" :class="bar.tone" :style="{ width: `${bar.percent}%`, '--bar-delay': `${index * 80}ms` }" /></div></div><p v-if="!data.equipment" class="fleet-empty">Nenhum equipamento cadastrado.</p></div><div class="availability-foot"><span>Bloqueados / inspeção</span><strong>{{ data.blocked_equipment || 0 }}</strong></div></article>
       </section>
       <DashboardTransportMap v-if="can('logistics.view')" />
-      <section v-if="can('logistics.view')" class="panel dashboard-agenda"><header><div><span class="eyebrow">PRÓXIMOS 7 DIAS</span><h2>Agenda de entregas e coletas</h2></div><router-link to="/transporte" class="text-link">Abrir logística <ArrowUpRight :size="15"/></router-link></header><div class="dashboard-agenda-list"><router-link v-for="task in agenda" :key="task.id" :to="{ path: '/transporte', query: { trip: String(task.id), quote: task.quote__number } }" class="dashboard-agenda-item"><div class="agenda-date"><strong>{{ task.scheduled_at ? new Date(task.scheduled_at).toLocaleDateString('pt-BR', { day: '2-digit' }) : '—' }}</strong><span>{{ task.scheduled_at ? new Date(task.scheduled_at).toLocaleDateString('pt-BR', { month: 'short' }) : 'Sem data' }}</span></div><div class="agenda-task-main"><strong>{{ task.quote__customer__name }}</strong><small>{{ task.leg === 'DELIVERY' ? 'Entrega' : 'Coleta' }} · {{ task.quote__number }} · {{ task.address }}</small></div><div class="agenda-task-time"><Clock3 :size="14"/>{{ agendaDate(task.scheduled_at) }}</div><StatusBadge :value="task.status" :label="transportStatusLabel(task.status)"/><ArrowUpRight :size="18" class="agenda-open-icon" /></router-link><div v-if="!agenda.length" class="commercial-empty">Nenhuma entrega ou coleta agendada para os próximos sete dias.</div></div></section>
-      <section v-if="can('rentals.view')" class="panel quotes-panel"><header><div><span class="eyebrow">COMERCIAL</span><h2>Orçamentos recentes</h2></div><router-link to="/locacoes" class="text-link">Ver todos <ArrowUpRight :size="15"/></router-link></header><div class="table-wrap"><table><thead><tr><th>Número</th><th>Cliente</th><th>Data</th><th>Status</th><th class="right">Valor</th><th class="right">Abrir</th></tr></thead><tbody><tr v-for="quote in recentRows" :key="quote.id"><td><router-link :to="{ path: '/locacoes', query: { quote: quote.number } }" class="record-link">{{ quote.number }}</router-link></td><td>{{ quote.customer__name }}</td><td>{{ shortDate(quote.created_at?.slice(0, 10)) }}</td><td><StatusBadge :value="quote.status" :label="quoteStatus[quote.status] || quote.status"/></td><td class="right"><strong>{{ money(quote.total) }}</strong></td><td class="right"><router-link :to="{ path: '/locacoes', query: { quote: quote.number } }" class="icon-btn" :aria-label="`Abrir orçamento ${quote.number}`"><ArrowUpRight :size="18" /></router-link></td></tr><tr v-if="!data.recent_quotes?.length"><td colspan="6" class="empty-cell"><ClipboardCheck :size="22"/>Nenhum orçamento cadastrado.</td></tr></tbody></table><PaginationBar v-model="recentPage" :total="(data.recent_quotes || []).length" /></div></section>
+      <section v-if="can('logistics.view')" class="panel dashboard-agenda"><header><div><span class="eyebrow">PRÓXIMOS 7 DIAS</span><h2>Agenda de entregas e coletas</h2></div><router-link :to="{ name: 'logistics', query: { tab: 'agenda' } }" class="text-link">Abrir logística <ArrowUpRight :size="15"/></router-link></header><div class="dashboard-agenda-list"><router-link v-for="task in agenda" :key="task.id" :to="{ path: '/transporte', query: { trip: String(task.id), quote: task.quote__number } }" class="dashboard-agenda-item"><div class="agenda-date"><strong>{{ task.scheduled_at ? new Date(task.scheduled_at).toLocaleDateString('pt-BR', { day: '2-digit', timeZone: 'America/Sao_Paulo' }) : '—' }}</strong><span>{{ task.scheduled_at ? new Date(task.scheduled_at).toLocaleDateString('pt-BR', { month: 'short', timeZone: 'America/Sao_Paulo' }) : 'Sem data' }}</span></div><div class="agenda-task-main"><strong>{{ task.quote__customer__name }}</strong><small>{{ task.leg === 'DELIVERY' ? 'Entrega' : 'Coleta' }} · {{ task.quote__number }} · {{ task.address }}</small></div><div class="agenda-task-time"><Clock3 :size="14"/>{{ agendaDate(task.scheduled_at) }}</div><StatusBadge :value="task.status" :label="transportStatusLabel(task.status)"/><ArrowUpRight :size="18" class="agenda-open-icon" /></router-link><div v-if="!agenda.length" class="commercial-empty">Nenhuma entrega ou coleta agendada para os próximos sete dias.</div></div></section>
+      <section v-if="can('rentals.view')" class="panel quotes-panel"><header><div><span class="eyebrow">COMERCIAL</span><h2>Orçamentos recentes</h2></div><router-link to="/locacoes" class="text-link">Ver todos <ArrowUpRight :size="15"/></router-link></header><div class="table-wrap"><table><thead><tr><th>Número</th><th>Cliente</th><th>Data</th><th>Status</th><th class="right">Valor</th><th class="right">Abrir</th></tr></thead><tbody><tr v-for="quote in recentRows" :key="quote.id"><td><router-link :to="{ path: '/locacoes', query: { quote: quote.number } }" class="record-link">{{ quote.number }}</router-link></td><td>{{ quote.customer__name }}</td><td>{{ formatDate(quote.created_at) }}</td><td><StatusBadge :value="quote.status" :label="rentalStatusLabel(quote.status)"/></td><td class="right"><strong>{{ money(quote.total) }}</strong></td><td class="right"><router-link :to="{ path: '/locacoes', query: { quote: quote.number } }" class="icon-btn" :aria-label="`Abrir orçamento ${quote.number}`"><ArrowUpRight :size="18" /></router-link></td></tr><tr v-if="!data.recent_quotes?.length"><td colspan="6" class="empty-cell"><ClipboardCheck :size="22"/>Nenhum orçamento cadastrado.</td></tr></tbody></table><PaginationBar v-model="recentPage" :total="(data.recent_quotes || []).length" /></div></section>
     </template>
   </div>
 </template>

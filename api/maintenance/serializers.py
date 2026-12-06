@@ -65,12 +65,17 @@ class ServiceOrderSerializer(serializers.ModelSerializer):
     rental_end_date = serializers.SerializerMethodField()
     rental_item_stage = serializers.SerializerMethodField()
     inspection_result = serializers.CharField(source="rental_inspection.result", read_only=True)
+    rental_repair = serializers.SerializerMethodField()
     activities = MaintenanceActivitySerializer(many=True, required=False)
 
     class Meta:
         model = ServiceOrder
         fields = "__all__"
         read_only_fields = ("opened_by", "number", "public_id", "opened_at", "rental_inspection")
+
+    def get_rental_repair(self, obj):
+        inspection = obj.rental_inspection
+        return bool(inspection and inspection.result != inspection.Result.PENDING and inspection.needs_repair)
 
     def get_rental_item_stage(self, obj):
         if not obj.rental_inspection_id:

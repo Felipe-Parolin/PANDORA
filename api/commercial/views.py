@@ -14,12 +14,11 @@ from rest_framework.viewsets import ModelViewSet
 from rest_framework.views import APIView
 from rest_framework.permissions import IsAuthenticated
 from accounts.permissions import ACLPermission
-from assets.models import Equipment
 from customers.models import Customer
-from maintenance.models import ServiceOrder
 from rentals.models import RentalQuote, RentalItem
 from core.models import AuditLog
 from .models import PurchaseRecommendation, MarketingCampaign
+from .purchases import analyze_purchases
 from .serializers import PurchaseRecommendationSerializer, MarketingCampaignSerializer
 
 
@@ -35,36 +34,6 @@ def render_campaign_html(campaign, unsubscribe_url):
         '</div></body></html>'
     )
 
-def suggest_models_to_buy(category_id, quote_items, orders_qs, lost_items, limit=3):
-    """Modelos da categoria que mais merecem reforço: mais locados, mais parados em manutenção e menos disponíveis.
-
-    Equipamentos com mesmo nome/marca/modelo são agrupados (são "o mesmo item" para efeito de compra).
-    Sem nenhum equipamento na categoria, usa o que os clientes pediram e não havia.
-    """
-    rentals_by_eq = {r["equipment_id"]: r["n"] for r in quote_items.order_by().values("equipment_id").annotate(n=Count("quote_id", distinct=True))}
-    orders_by_eq = {r["equipment_id"]: r["n"] for r in orders_qs.order_by().values("equipment_id").annotate(n=Count("id"))}
-    groups = {}
-    for eq in Equipment.objects.filter(category_id=category_id).exclude(status=Equipment.Status.INACTIVE):
-        key = (eq.name.strip().lower(), eq.brand.strip().lower(), eq.model.strip().lower())
-        g = groups.setdefault(key, {"name": eq.name.strip(), "brand": eq.brand.strip(), "model": eq.model.strip(), "units": 0,
-                                    "available": 0, "rentals_90d": 0, "service_orders_90d": 0, "_rates": []})
-        g["units"] += 1
-        g["available"] += 1 if eq.status == Equipment.Status.AVAILABLE else 0
-        g["rentals_90d"] += rentals_by_eq.get(eq.pk, 0)
-        g["service_orders_90d"] += orders_by_eq.get(eq.pk, 0)
-        g["_rates"].append(float(eq.daily_rate))
-    ranked = sorted(groups.values(), key=lambda g: (-g["rentals_90d"], -g["service_orders_90d"], g["available"], g["name"].lower()))
-    result = []
-    for g in ranked[:limit]:
-        rates = g.pop("_rates")
-        g["avg_daily_rate"] = round(sum(rates) / len(rates), 2) if rates else None
-        g["source"] = "catalog"
-        result.append(g)
-    if not result:
-        result = [{"name": item, "brand": "", "model": "", "units": 0, "available": 0, "rentals_90d": 0,
-                   "service_orders_90d": 0, "avg_daily_rate": None, "source": "requested"} for item in lost_items[:limit]]
-    return result
-
 
 class PurchaseRecommendationViewSet(ModelViewSet):
     queryset = PurchaseRecommendation.objects.select_related("category", "decided_by")
@@ -75,118 +44,12 @@ class PurchaseRecommendationViewSet(ModelViewSet):
 
     @action(detail=False, methods=["post"], url_path="analyze")
     def analyze(self, request):
-        """Evidence-based category recommendations using the last 90 days."""
-        since = timezone.localdate() - timedelta(days=90)
-        created = []
-        categories = list(Equipment.objects.values("category_id", "category__name").annotate(total=Count("id")))
-        # Pedidos não atendidos (ruptura) também geram sugestão, mesmo para categorias que a empresa ainda não possui.
-        from ai.models import UnfulfilledDemand
-        lost_qs = UnfulfilledDemand.objects.filter(requested_at__gte=since)
-        known_ids = {row["category_id"] for row in categories}
-        lost_category_ids = set(lost_qs.exclude(category__isnull=True).values_list("category_id", flat=True))
-        lost_category_ids |= set(lost_qs.filter(category__isnull=True, equipment__isnull=False).values_list("equipment__category_id", flat=True))
-        if lost_category_ids - known_ids:
-            from assets.models import EquipmentCategory
-            for extra in EquipmentCategory.objects.filter(pk__in=lost_category_ids - known_ids):
-                categories.append({"category_id": extra.pk, "category__name": extra.name, "total": 0})
-        for row in categories:
-            category_id = row["category_id"]
-            lost_rows = list(lost_qs.filter(Q(category_id=category_id) | Q(category__isnull=True, equipment__category_id=category_id)).select_related("equipment"))
-            lost_requests = len(lost_rows)
-            lost_units = sum(item.quantity for item in lost_rows)
-            lost_customers = len({item.customer_id or f"anon-{item.pk}" for item in lost_rows})
-            lost_revenue = 0.0
-            lost_rate_known = 0
-            for item in lost_rows:
-                rate = item.expected_daily_rate if item.expected_daily_rate is not None else (item.equipment.daily_rate if item.equipment_id else None)
-                if rate is not None:
-                    lost_revenue += float(rate) * item.requested_days * item.quantity
-                    lost_rate_known += 1
-            lost_by_reason = {}
-            for item in lost_rows:
-                lost_by_reason[item.get_reason_display()] = lost_by_reason.get(item.get_reason_display(), 0) + item.quantity
-            lost_items = sorted({item.requested_item.strip() for item in lost_rows if item.requested_item.strip()})
-            assets = Equipment.objects.filter(category_id=category_id)
-            available = assets.filter(status=Equipment.Status.AVAILABLE).count()
-            rented = assets.filter(status=Equipment.Status.RENTED).count()
-            unavailable = assets.exclude(status=Equipment.Status.AVAILABLE).count()
-            orders_qs = ServiceOrder.objects.filter(equipment__category_id=category_id, opened_at__date__gte=since).exclude(
-                status=ServiceOrder.Status.CANCELLED
-            )
-            orders = orders_qs.count()
-            completed = orders_qs.filter(closed_at__isnull=False)
-            downtime_hours = 0.0
-            for opened, closed in completed.values_list("opened_at", "closed_at"):
-                if opened and closed and closed >= opened:
-                    downtime_hours += (closed - opened).total_seconds() / 3600
-            open_orders = orders_qs.exclude(status=ServiceOrder.Status.COMPLETED).count()
-            recurrent_equipment = orders_qs.values("equipment_id").annotate(total_orders=Count("id")).filter(total_orders__gte=2).count()
-            monthly_rows = list(
-                RentalItem.objects.filter(equipment__category_id=category_id, quote__created_at__date__gte=since)
-                .exclude(quote__status__in=(RentalQuote.Status.CANCELLED, RentalQuote.Status.EXPIRED))
-                .annotate(month=TruncMonth("quote__created_at")).values("month").annotate(requests=Count("quote_id", distinct=True)).order_by("month")
-            )
-            monthly_demand = [{"month": item["month"].strftime("%Y-%m"), "requests": item["requests"]} for item in monthly_rows]
-            quote_items = RentalItem.objects.filter(
-                equipment__category_id=category_id, quote__created_at__date__gte=since
-            ).exclude(quote__status__in=(RentalQuote.Status.CANCELLED, RentalQuote.Status.EXPIRED))
-            demand = quote_items.values("quote_id").distinct().count()
-            requested_units = quote_items.count()
-            utilization = round((rented / row["total"] * 100), 1) if row["total"] else 0
-            unavailable_events = orders_qs.count() + assets.filter(status__in=(Equipment.Status.MAINTENANCE, Equipment.Status.INSPECTION)).count()
-            avg_downtime = round(downtime_hours / max(1, completed.count()), 1) if completed.exists() else 0
-            reasons = []
-            if available == 0 and row["total"] > 0: reasons.append("Nenhuma unidade está marcada como disponível no momento.")
-            if utilization >= 75: reasons.append(f"Ocupação atual de {utilization}% do parque.")
-            if open_orders >= 3: reasons.append(f"{open_orders} ordens de serviço ainda não concluídas na janela.")
-            if demand >= 5 and available <= max(1, row["total"] * .25): reasons.append(f"{demand} locações distintas e {requested_units} itens solicitados em 90 dias.")
-            if avg_downtime >= 24: reasons.append(f"Tempo médio de indisponibilidade por OS concluída: {avg_downtime:.1f} horas.")
-            if recurrent_equipment: reasons.append(f"{recurrent_equipment} equipamento(s) tiveram duas ou mais ordens de serviço no período.")
-            if lost_requests:
-                text = f"Ruptura: {lost_requests} pedido(s) de cliente não atendido(s) em 90 dias, somando {lost_units} unidade(s)"
-                if lost_revenue:
-                    text += f" e cerca de R$ {lost_revenue:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".") + " em receita perdida registrada"
-                reasons.append(text + ".")
-            if not reasons: continue
-            priority = "HIGH" if (available == 0 and row["total"] > 0) or open_orders >= 5 or utilization >= 90 or lost_requests >= 3 or lost_units >= 4 else "MEDIUM"
-            suggested = max(1, min(10, max(demand // 5, lost_units) or 1))
-            evidence = {
-                "window_days": 90, "as_of": str(timezone.localdate()), "rented": rented,
-                "unavailable": unavailable, "utilization_percent": utilization,
-                "open_service_orders": open_orders, "service_orders_total": orders,
-                "completed_service_orders": completed.count(), "downtime_hours": round(downtime_hours, 1),
-                "average_downtime_hours": avg_downtime, "unavailable_events": unavailable_events,
-                "equipment_with_recurrent_service": recurrent_equipment, "monthly_demand": monthly_demand,
-                "distinct_rentals": demand, "requested_equipment_items": requested_units,
-                "lost_requests": lost_requests, "lost_units": lost_units, "lost_customers": lost_customers,
-                "lost_revenue": round(lost_revenue, 2), "lost_by_reason": lost_by_reason, "lost_requested_items": lost_items[:10],
-                "lost_missing_rates": lost_requests - lost_rate_known,
-                "suggested_equipment": suggest_models_to_buy(category_id, quote_items, orders_qs, lost_items),
-                "limitations": "Demanda considera itens em orçamentos/locações não cancelados e os pedidos não atendidos registrados pela equipe comercial; pedidos recusados que ninguém registrou não entram na conta."
-            }
-            rec, was_created = PurchaseRecommendation.objects.get_or_create(
-                category_id=category_id, status=PurchaseRecommendation.Status.PENDING,
-                defaults={"current_total": row["total"], "current_available": available, "demand_events": demand,
-                          "maintenance_orders": orders, "unavailable_days": round(downtime_hours / 24, 2),
-                          "suggested_quantity": suggested,
-                          "priority": priority, "rationale": " ".join(reasons), "evidence": evidence}
-            )
-            if not was_created:
-                rec.current_total = row["total"]
-                rec.current_available = available
-                rec.demand_events = demand
-                rec.maintenance_orders = orders
-                rec.unavailable_days = round(downtime_hours / 24, 2)
-                rec.suggested_quantity = suggested
-                rec.priority = priority
-                rec.rationale = " ".join(reasons)
-                rec.evidence = evidence
-                rec.save(update_fields=("current_total", "current_available", "demand_events", "maintenance_orders", "unavailable_days", "suggested_quantity", "priority", "rationale", "evidence", "updated_at"))
-            if was_created:
-                created.append(rec)
-        uncategorized = lost_qs.filter(category__isnull=True, equipment__isnull=True).count()
-        return Response({"created": len(created), "lost_without_category": uncategorized,
-                         "recommendations": self.get_serializer(created, many=True).data})
+        created, uncategorized = analyze_purchases()
+        return Response({
+            "created": len(created),
+            "lost_without_category": uncategorized,
+            "recommendations": self.get_serializer(created, many=True).data,
+        })
 
     @action(detail=True, methods=["post"], url_path="decision")
     def decision(self, request, pk=None):

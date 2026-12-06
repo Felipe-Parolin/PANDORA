@@ -24,10 +24,11 @@ export const formatPercent = value => empty(value) || !Number.isFinite(Number(va
 
 export function formatDate(value, options = {}) {
   if (empty(value)) return '—'
-  // Uma data sem horário é um dia do calendário, não um instante à meia-noite UTC.
-  const date = new Date(/^\d{4}-\d{2}-\d{2}$/.test(value) ? `${value}T12:00:00` : value)
+  const dateOnly = /^\d{4}-\d{2}-\d{2}$/.test(value)
+  const date = new Date(dateOnly ? `${value}T00:00:00Z` : value)
   if (!Number.isFinite(date.getTime())) return '—'
-  return date.toLocaleDateString('pt-BR', options)
+  const timeZone = dateOnly ? 'UTC' : (options.timeZone || 'America/Sao_Paulo')
+  return date.toLocaleDateString('pt-BR', { ...options, timeZone })
 }
 
 export const rentalStatusLabel = value => ({

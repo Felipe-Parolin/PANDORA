@@ -3,15 +3,14 @@ import { formatPlate } from '../services/formatters'
 // Roteiro do dia: tudo que deve ser entregue/retirado, por manhã e tarde, com peso disponível no veículo, mapa e PDF.
 import { computed, onMounted, ref, watch } from 'vue'
 import { ChevronLeft, ChevronRight, FileDown, MapPin, RefreshCw, Truck } from 'lucide-vue-next'
+import GoogleMapsLinks from './GoogleMapsLinks.vue'
 import RouteMap from './RouteMap.vue'
 import StatusBadge from './StatusBadge.vue'
 import { api, apiError } from '../services/api'
 
 const vehicleLabel = vehicle => vehicle.plate ? String(vehicle.label || vehicle.plate).replace(vehicle.plate, formatPlate(vehicle.plate)) : vehicle.label
 const COLORS = ['#c2410c', '#1d4ed8', '#047857', '#7e22ce', '#be123c', '#0f766e']
-const localToday = () => new Date().toLocaleDateString('en-CA')
-
-const day = ref(localToday())
+const day = defineModel('day', { type: String, required: true })
 const vehicleFilter = ref('')
 const periodFilter = ref('ALL')
 const plan = ref(null)
@@ -61,24 +60,30 @@ async function downloadPdf() {
 const visiblePeriods = computed(() => (plan.value?.periods || []).filter(p => periodFilter.value === 'ALL' || p.key === periodFilter.value))
 
 const PERIOD_NAMES = { MORNING: 'Manhã', AFTERNOON: 'Tarde' }
-// Uma rota por veículo e período: o veículo sai do depósito, passa por todas as paradas do período e volta.
-// A numeração é contínua no dia (parada 1, 2, 3…) e não muda ao filtrar por período.
 const routes = computed(() => {
   if (!plan.value) return []
-  const byId = new Map(plan.value.stops.map(s => [s.id, s]))
-  const result = []
-  let colorIndex = 0
+  const byId = new Map(plan.value.stops.map(stop => [stop.id, stop]))
+  const groups = new Map()
   for (const vehicle of plan.value.vehicles) {
-    const ordered = vehicle.stops.map(id => byId.get(id)).filter(Boolean)
-    const numbered = ordered.map((s, i) => ({ id: s.id, n: i + 1, period: s.period, latitude: s.latitude, longitude: s.longitude, title: `${s.time} · ${s.action_label} · ${s.customer_name}`, subtitle: s.address }))
-    for (const period of ['MORNING', 'AFTERNOON']) {
-      if (periodFilter.value !== 'ALL' && periodFilter.value !== period) continue
-      const stops = numbered.filter(s => s.period === period)
-      if (!stops.length) continue
-      result.push({ key: `${vehicle.vehicle || 'none'}-${period}`, label: `${vehicleLabel(vehicle)} · ${PERIOD_NAMES[period]}`, color: COLORS[colorIndex++ % COLORS.length], loop: true, stops })
+    for (const id of vehicle.stops) {
+      const stop = byId.get(id)
+      if (!stop || periodFilter.value !== 'ALL' && stop.period !== periodFilter.value) continue
+      const key = stop.route_plan
+        ? `published-${stop.route_plan}`
+        : `manual-${vehicle.vehicle}-${stop.period}-${stop.trip_reference || ''}`
+      if (!groups.has(key)) groups.set(key, {
+        key, label: `${vehicleLabel(vehicle)} · ${stop.trip_reference || PERIOD_NAMES[stop.period]}`,
+        color: COLORS[groups.size % COLORS.length], loop: true, stops: [],
+        exportable: Boolean(vehicle.vehicle && (!stop.route_plan || stop.route_accepted)),
+      })
+      const group = groups.get(key)
+      group.stops.push({
+        ...stop, n: group.stops.length + 1, title: `${stop.time} · ${stop.action_label} · ${stop.customer_name}`,
+        subtitle: stop.address,
+      })
     }
   }
-  return result
+  return [...groups.values()]
 })
 const stopNumber = id => {
   for (const route of routes.value) { const hit = route.stops.find(s => s.id === id); if (hit) return hit.n }
@@ -96,7 +101,7 @@ onMounted(() => load())
   <section class="panel dayplan">
     <div class="dayplan-toolbar">
       <button class="icon-btn" title="Dia anterior" @click="shift(-1)"><ChevronLeft :size="18" /></button>
-      <label>Data<AppDateTime v-model="day" type="date" /></label>
+      <label>Data<AppDateTime v-model="day" type="date" aria-label="Data do mapa" required /></label>
       <button class="icon-btn" title="Próximo dia" @click="shift(1)"><ChevronRight :size="18" /></button>
       <div class="dayplan-filter-fields">
       <label>Veículo<AppSelect searchable v-model="vehicleFilter"><option value="">Todos</option><option v-for="v in (plan?.vehicles || []).filter(v => v.vehicle)" :key="v.vehicle" :value="v.vehicle">{{ formatPlate(v.plate) }}</option></AppSelect></label>
@@ -110,6 +115,13 @@ onMounted(() => load())
     <strong style="text-transform: capitalize">{{ longDate }}</strong><div class="report-download"><span class="download-file-mark"><FileDown :size="26" /></span><div><strong>Roteiro de entregas e coletas</strong><small>PDF · {{ longDate }} · {{ plan?.stops.length || 0 }} parada(s)</small></div><button class="btn primary download-btn" :disabled="loading || downloading || !plan?.stops.length" @click="downloadPdf"><FileDown :size="18" />{{ downloading ? 'Gerando PDF...' : 'Baixar roteiro em PDF' }}</button></div>
 
     <template v-if="plan">
+      <details v-if="routes.some(route => route.exportable)" class="dayplan-map-links">
+        <summary>Abrir roteiro no Google Maps</summary>
+        <div v-for="route in routes.filter(item => item.exportable)" :key="route.key">
+          <strong>{{ route.label }}</strong>
+          <GoogleMapsLinks :origin="plan.origin" :stops="route.stops" />
+        </div>
+      </details>
       <div class="dayplan-chips">
         <span>{{ plan.summary.total }} operação(ões)</span><span>{{ plan.summary.deliveries }} entrega(s)</span><span>{{ plan.summary.pickups }} retirada(s)</span>
         <span>Manhã: {{ plan.summary.morning }}</span><span>Tarde: {{ plan.summary.afternoon }}</span>
@@ -165,3 +177,9 @@ onMounted(() => load())
     <p v-else-if="loading" class="dayplan-empty">Montando o roteiro…</p>
   </section>
 </template>
+
+<style scoped>
+.dayplan-map-links { display: grid; padding: 12px 0; }
+.dayplan-map-links summary { cursor: pointer; color: var(--green); font-weight: 650; }
+.dayplan-map-links > div { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; margin-top: 9px; }
+</style>

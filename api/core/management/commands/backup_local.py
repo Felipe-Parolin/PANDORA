@@ -48,7 +48,7 @@ class Command(BaseCommand):
         if output.exists():
             raise CommandError("O arquivo já existe. Escolha outro nome para preservar o backup anterior.")
         binary=find_pg_dump(options["pg_dump"])
-        restore=binary.with_name("pg_restore.exe" if os.name=="nt" else "pg_restore")
+        restore = binary.with_name(f"pg_restore{binary.suffix}" if binary.suffix.lower() == ".exe" else "pg_restore")
         if not restore.is_file():
             raise CommandError("pg_restore não encontrado ao lado do pg_dump; a verificação é obrigatória.")
         output.parent.mkdir(parents=True,exist_ok=True)

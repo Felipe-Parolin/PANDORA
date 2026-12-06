@@ -23,7 +23,10 @@ from .models import RentalDocument, RentalExtension, RentalInspection, RentalQuo
 from .freight import estimate_freight, estimate_period_freight, lookup_cep
 from .serializers import RentalInspectionSerializer, RentalQuoteSerializer
 from .operations import deliver_items, return_items, finalize_items, extend_items
-from .services import availability_reason, ensure_inspections, ensure_pre_rental_orders, ensure_return_orders, refresh_equipment_status
+from .services import (
+    availability_reason, availability_reasons, ensure_inspections, ensure_pre_rental_orders,
+    ensure_return_orders, refresh_equipment_status,
+)
 
 
 class RentalQuoteViewSet(ModelViewSet):
@@ -354,64 +357,6 @@ class RentalQuoteViewSet(ModelViewSet):
             return Response({"detail": "Cancele ou conclua o fluxo antes de excluir esta locação."}, status=status.HTTP_409_CONFLICT)
         return super().destroy(request, *args, **kwargs)
 
-    @staticmethod
-    def _blocked_reasons(equipment_list, start, end, ignore_quote=None):
-        """Mapa equipamento -> motivo de bloqueio (ausente = disponível) para o período."""
-        from maintenance.models import MaintenancePlan
-        from maintenance.services import maintenance_alert_status
-        from rentals.models import RentalItem
-        equipment_ids = [item.pk for item in equipment_list]
-        rental_conflicts = set(RentalItem.objects.filter(
-            equipment_id__in=equipment_ids,
-            quote__status__in=(RentalQuote.Status.APPROVED, RentalQuote.Status.ACTIVE, RentalQuote.Status.RETURNED),
-            start_date__lte=end, end_date__gte=start, stage__in=("PENDING", "DELIVERED", "RETURNED"),
-        ).exclude(quote=ignore_quote).values_list("equipment_id", flat=True))
-        orders = ServiceOrder.objects.filter(equipment_id__in=equipment_ids).exclude(
-            status__in=(ServiceOrder.Status.COMPLETED, ServiceOrder.Status.CANCELLED)
-        ).exclude(
-            maintenance_type=ServiceOrder.Type.PREVENTIVE,
-            status=ServiceOrder.Status.SCHEDULED,
-        ).exclude(
-            maintenance_type=ServiceOrder.Type.PRE_RENTAL,
-            rental_inspection__quote__status__in=(RentalQuote.Status.DRAFT, RentalQuote.Status.SENT),
-        )
-        if ignore_quote:
-            orders = orders.exclude(maintenance_type=ServiceOrder.Type.PRE_RENTAL, rental_inspection__quote=ignore_quote)
-        from django.db.models import Q
-        orders = orders.exclude(Q(maintenance_type="PRE_RENTAL", rental_inspection__quote__status__in=("APPROVED", "ACTIVE")) & ~Q(rental_inspection__result="BLOCKED"))
-        open_order_ids = set(orders.values_list("equipment_id", flat=True))
-        scheduled_preventive_ids = set(ServiceOrder.objects.filter(
-            equipment_id__in=equipment_ids,
-            maintenance_type=ServiceOrder.Type.PREVENTIVE,
-            status=ServiceOrder.Status.SCHEDULED,
-            scheduled_at__date__gte=start,
-            scheduled_at__date__lte=end,
-        ).values_list("equipment_id", flat=True))
-        critical_ids = set()
-        plans = MaintenancePlan.objects.filter(
-            equipment_id__in=equipment_ids, active=True,
-            criticality=MaintenancePlan.Criticality.CRITICAL,
-        ).select_related("equipment")
-        for plan in plans:
-            if maintenance_alert_status(plan) == "CRITICAL":
-                critical_ids.add(plan.equipment_id)
-        reasons = {}
-        for equipment in equipment_list:
-            reason = None
-            if equipment.status in {Equipment.Status.MAINTENANCE, Equipment.Status.INSPECTION, Equipment.Status.INACTIVE}:
-                reason = "Equipamento bloqueado pela situação operacional."
-            elif equipment.pk in rental_conflicts:
-                reason = "Já existe uma locação aprovada no período informado."
-            elif equipment.pk in open_order_ids:
-                reason = "Existe uma ordem de serviço aberta para o equipamento."
-            elif equipment.pk in scheduled_preventive_ids:
-                reason = "Há manutenção preventiva agendada dentro do período informado."
-            elif equipment.pk in critical_ids:
-                reason = "Existe manutenção crítica vencida por data ou horas de uso."
-            if reason:
-                reasons[equipment.pk] = reason
-        return reasons
-
     @action(detail=False, methods=["get"], url_path="availability-categories")
     def availability_categories(self, request):
         """Resumo por categoria: total do parque e unidades livres no período (evita listar centenas de equipamentos)."""
@@ -426,7 +371,7 @@ class RentalQuoteViewSet(ModelViewSet):
         if request.query_params.get("ignore_quote"):
             ignore_quote = self.get_queryset().filter(pk=request.query_params["ignore_quote"]).first()
         equipment_list = list(Equipment.objects.exclude(status=Equipment.Status.INACTIVE).select_related("category"))
-        reasons = self._blocked_reasons(equipment_list, start, end, ignore_quote)
+        reasons = availability_reasons(equipment_list, start, end, ignore_quote)
         summary = {}
         for item in equipment_list:
             row = summary.setdefault(item.category_id, {"id": item.category_id, "name": item.category.name, "parent": item.category.parent_id,
@@ -506,7 +451,7 @@ class RentalQuoteViewSet(ModelViewSet):
         queryset = queryset.order_by(order_fields[ordering], "pk")
         total = queryset.count()
         equipment_page = list(queryset[(page - 1) * page_size:page * page_size])
-        reasons = self._blocked_reasons(equipment_page, start, end, ignore_quote)
+        reasons = availability_reasons(equipment_page, start, end, ignore_quote)
         available, blocked = [], []
         for equipment in equipment_page:
             reason = reasons.get(equipment.pk)
@@ -527,12 +472,14 @@ class RentalInspectionViewSet(ModelViewSet):
     ).prefetch_related("media")
     serializer_class = RentalInspectionSerializer
     permission_classes = [ACLPermission]
-    acl_view = "rentals.view"
+    acl_view = ("rentals.view", "maintenance.view")
     acl_manage = ("rentals.inspect", "maintenance.manage")
     http_method_names = ("get", "patch", "head", "options")
 
     def get_queryset(self):
         queryset = super().get_queryset()
+        if not self.request.user.has_acl("rentals.view"):
+            queryset = queryset.filter(service_order__isnull=False)
         for param, field in (("quote", "quote_id"), ("type", "inspection_type"), ("equipment", "equipment_id")):
             value = self.request.query_params.get(param)
             if value:

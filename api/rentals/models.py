@@ -156,6 +156,12 @@ class RentalInspection(models.Model):
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
+    @property
+    def needs_repair(self):
+        return self.result == self.Result.BLOCKED or (
+            self.inspection_type == self.Type.RETURN and self.condition in {self.Condition.DAMAGED, self.Condition.CRITICAL}
+        )
+
     class Meta:
         ordering = ("inspection_type", "equipment__internal_code")
         constraints = [

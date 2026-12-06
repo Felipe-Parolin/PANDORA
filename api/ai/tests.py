@@ -94,6 +94,7 @@ class ProviderTests(SimpleTestCase):
         self.assertEqual(self.provider(session).complete_json("s", "u"), {"a": 1})
         sent = session.post.call_args.kwargs["json"]
         self.assertEqual(sent["response_format"], {"type": "json_object"})
+        self.assertIn("JSON", sent["messages"][0]["content"])
         self.assertEqual(session.post.call_args.kwargs["headers"]["Authorization"], "Bearer k")
 
     @mock.patch("ai.providers.time.sleep")
@@ -223,7 +224,8 @@ class RecommendationGenerationTests(Fixture, TestCase):
         self.assertEqual(item.estimated_recoverable_revenue, 500)
         self.assertEqual(item.estimated_purchase_cost, 12000)
         self.assertIsNotNone(item.estimated_monthly_benefit)
-        self.assertIn("não lucro líquido", item.rationale)
+        self.assertIn("receita bruta potencial", item.rationale)
+        self.assertIn("lucro líquido", item.rationale)
 
     def test_duplicate_pending_recommendations_are_not_recreated(self):
         self.order(self.mixer, "Segunda falha no motor.", days=10)
@@ -433,10 +435,11 @@ class ApiTests(Fixture, TestCase):
         self.assertEqual(self.client.get("/api/ai/status/").status_code, 403)
 
     def test_order_context_fills_symptoms_and_requires_matching_equipment(self):
-        response = self.client.post("/api/ai/diagnose/", {"service_order": self.old.pk}, format="json")
-        self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.data["query"], self.old.symptoms)
-        mismatch = self.client.post("/api/ai/diagnose/", {"service_order": self.old.pk, "equipment": self.generator.pk}, format="json")
+        order = self.order(self.mixer, "Motor zumbe.", status=ServiceOrder.Status.OPEN)
+        response = self.client.post("/api/ai/diagnose/", {"service_order": order.pk}, format="json")
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(response.data["query"], order.symptoms)
+        mismatch = self.client.post("/api/ai/diagnose/", {"service_order": order.pk, "equipment": self.generator.pk}, format="json")
         self.assertEqual(mismatch.status_code, 400)
 
     def test_manual_question_without_sources_does_not_call_the_model(self):

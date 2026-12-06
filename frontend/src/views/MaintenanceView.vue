@@ -42,8 +42,6 @@ const deleting = ref(null)
 const mediaEquipment = ref(null)
 const mediaOrder = ref(null)
 const mediaReturnModal = ref(null)
-const inspectionContext = ref(null)
-const inspectionEditor = ref(null)
 const expandedRentalGroup = ref(null)
 const error = ref('')
 const busy = ref(false)
@@ -77,16 +75,21 @@ const planForm = reactive({
 })
 
 const terminalStatuses = ['COMPLETED', 'CANCELLED']
-const rentalOrders = computed(() => orders.value.filter(item => ['PRE_RENTAL', 'POST_RENTAL'].includes(item.maintenance_type)))
+const rentalOrders = computed(() => orders.value.filter(order => order.rental_inspection))
+const workshopOrders = computed(() => orders.value.filter(order => !order.rental_inspection || order.rental_repair))
+const activePlanOrders = computed(() => {
+  const byPlan = new Map()
+  for (const order of workshopOrders.value) {
+    if (order.plan && !terminalStatuses.includes(order.status) && !byPlan.has(order.plan)) byPlan.set(order.plan, order)
+  }
+  return byPlan
+})
 const rentalGroupKey = order => order.rental_quote_id ? `quote-${order.rental_quote_id}` : 'unlinked'
 const maintenanceTabs = [
   { key: 'rental', label: 'Locação', icon: ClipboardPlus },
   { key: 'workshop', label: 'Oficina e revisões', icon: Wrench },
 ]
-const categoryOrders = computed(() => orders.value.filter(order => ({
-  rental: ['PRE_RENTAL', 'POST_RENTAL'],
-  workshop: ['PREVENTIVE', 'SCHEDULED', 'CORRECTIVE'],
-})[tab.value]?.includes(order.maintenance_type)).sort((a, b) =>
+const categoryOrders = computed(() => [...(tab.value === 'rental' ? rentalOrders.value : workshopOrders.value)].sort((a, b) =>
   Number(terminalStatuses.includes(a.status)) - Number(terminalStatuses.includes(b.status))
   || Number(b.priority === 'CRÍTICA') - Number(a.priority === 'CRÍTICA')
   || (a.scheduled_at || '').localeCompare(b.scheduled_at || '')
@@ -199,7 +202,7 @@ function openOrder(item = null, defaults = {}) {
   }
   editing.value = item
   modal.value = item ? 'order' : 'quick-order'
-  orderStep.value = 0; inspectionContext.value = null; orderActivities.value = []
+  orderStep.value = 0; orderActivities.value = []
   checklistError.value = ''; checklistLoading.value = false
   const session = ++orderSession
   error.value = ''
@@ -224,28 +227,22 @@ function openOrder(item = null, defaults = {}) {
     symptoms: '', diagnosis: '', technician: '', status: 'OPEN', scheduled_at: '', final_tests: '',
     released: false, labor_hours: 0, parts_used: '', abandoned_reason: '', ...defaults,
   })
-  if (item) loadOrderChecklist(item, session)
+  if (item && !item.rental_inspection) loadOrderChecklist(item, session)
 }
 
 async function loadOrderChecklist(item, session = orderSession) {
   checklistLoading.value = true; checklistError.value = ''
   try {
-    if (item.rental_inspection) {
-      const { data } = await api.get(`/rental-quotes/${item.rental_quote_id}/`)
-      if (session !== orderSession || editing.value?.id !== item.id) return
-      inspectionContext.value = { quote: data, type: item.maintenance_type === 'POST_RENTAL' ? 'RETURN' : 'PRE_RENTAL', initialId: item.rental_inspection }
-    } else {
-      let points = item.activities?.map(activity => ({ ...activity })) || []
-      if (!points.length && !terminalStatuses.includes(item.status)) {
-        let template = plans.value.find(plan => plan.id === item.plan)?.checklist || []
-        if (!template.length) {
-          const { data } = await api.get('/service-orders/checklist-template/', { params: { type: item.maintenance_type } })
-          template = data.checklist || []
-        }
-        points = template.map(check => ({ description: typeof check === 'string' ? check : check.label, completed: false, hours: 0, part_used: '', quantity: null })).filter(check => check.description)
+    let points = item.activities?.map(activity => ({ ...activity })) || []
+    if (!points.length && !terminalStatuses.includes(item.status)) {
+      let template = plans.value.find(plan => plan.id === item.plan)?.checklist || []
+      if (!template.length) {
+        const { data } = await api.get('/service-orders/checklist-template/', { params: { type: item.maintenance_type } })
+        template = data.checklist || []
       }
-      if (session === orderSession && editing.value?.id === item.id) orderActivities.value = points
+      points = template.map(check => ({ description: typeof check === 'string' ? check : check.label, completed: false, hours: 0, part_used: '', quantity: null })).filter(check => check.description)
     }
+    if (session === orderSession && editing.value?.id === item.id) orderActivities.value = points
   } catch (event) { if (session === orderSession) checklistError.value = apiError(event) }
   finally { if (session === orderSession) checklistLoading.value = false }
 }
@@ -282,26 +279,33 @@ async function saveOrderProgress() {
   } catch (event) { error.value = apiError(event); return false }
   finally { busy.value = false }
 }
-async function inspectionChanged() {
-  const session = orderSession, id = editing.value?.id
-  await load()
-  if (session !== orderSession) return
-  const fresh = orders.value.find(item => item.id === id)
-  if (!fresh) return
-  editing.value = fresh
-  orderForm.diagnosis = fresh.diagnosis
-  orderForm.status = fresh.status; orderForm.released = fresh.released; orderForm.final_tests = fresh.final_tests
+function openRentalInspection(order) {
+  orderSession += 1
+  editing.value = order
+  error.value = ''
+  modal.value = 'rental-inspection'
 }
+
+async function refreshInspectionOrder(id) {
+  const { data } = await api.get(`/service-orders/${id}/`)
+  const index = orders.value.findIndex(item => item.id === id)
+  if (index >= 0) orders.value[index] = data
+  if (modal.value === 'rental-inspection' && editing.value?.id === id) editing.value = data
+}
+
+function openRepair(order) {
+  selectTab('workshop')
+  openOrder(order)
+}
+
 async function finishOrder() {
-  if (busy.value || inspectionEditor.value?.busy) return
-  if (inspectionEditor.value?.editable && inspectionEditor.value.hasChanges && !await inspectionEditor.value.save()) { orderStep.value = 2; return }
-  if (!await saveOrderProgress()) return
+  if (busy.value || !await saveOrderProgress()) return
   modal.value = null
   await load()
 }
-async function nextOrderStep() {
-  if (busy.value || inspectionEditor.value?.busy) return
-  if (orderStep.value === 2 && inspectionEditor.value?.editable && inspectionEditor.value.hasChanges && !await inspectionEditor.value.save()) return
+
+function nextOrderStep() {
+  if (busy.value) return
   error.value = orderStep.value === 1 ? orderProblem() : ''
   if (!error.value) orderStep.value = Math.min(orderStep.value + 1, 3)
 }
@@ -439,11 +443,15 @@ function applyRouteContext() {
   if (route.query.order) {
     const matched = orders.value.find(order => String(order.id) === String(route.query.order))
     if (matched) {
-      tab.value = matched.rental_quote_number ? 'rental' : 'workshop'
+      const inWorkshop = !matched.rental_inspection || (matched.rental_repair && route.query.tab === 'workshop')
+      tab.value = inWorkshop ? 'workshop' : 'rental'
       queue.value = 'ALL'
       search.value = ''
-      if (matched.rental_quote_number) expandedRentalGroup.value = rentalGroupKey(matched)
-      openOrder(matched)
+      if (inWorkshop) openOrder(matched)
+      else {
+        expandedRentalGroup.value = rentalGroupKey(matched)
+        openRentalInspection(matched)
+      }
     }
     return
   }
@@ -485,15 +493,15 @@ const { page: rentalGroupPage, items: rentalGroupRows } = usePagination(rentalGr
 
       <div class="maintenance-sections">
       <section class="panel list-panel">
-        <header class="list-toolbar list-controls maintenance-list-toolbar"><label class="list-control list-search"><span>Pesquisar</span><span class="search-box"><Search :size="17" /><input v-model="search" type="search" :placeholder="tab === 'rental' ? 'Locação, cliente, equipamento ou OS' : 'OS, equipamento ou técnico'" aria-label="Pesquisar manutenção" /></span></label><label class="list-control"><span>Etapa</span><AppSelect v-model="queue"><option v-for="item in queueTabs" :key="item.key" :value="item.key">{{ item.label }} ({{ item.count }})</option></AppSelect></label><ListOrdering v-model="ordering" :options="sortOptions" /><div class="filter-meta"><span class="result-count">{{ tab === 'rental' ? `${rentalGroups.length} locação(ões)` : `${filteredOrders.length} OS` }}</span><div class="maintenance-filter-actions"><button type="button" class="btn secondary" :aria-expanded="moreFilters" @click="moreFilters = !moreFilters">{{ moreFilters ? 'Menos filtros' : 'Mais filtros' }}<span v-if="advancedFilterCount" class="filter-badge">{{ advancedFilterCount }}</span></button><button v-if="hasFilters" type="button" class="btn secondary" @click="clearFilters">Limpar filtros</button></div></div></header><div v-if="moreFilters" class="list-controls maintenance-more-filters"><label class="list-control"><span>Equipamento</span><AppSelect searchable v-model="equipmentFilter"><option value="">Todos</option><option v-for="item in equipmentOptions" :key="item.id" :value="item.id">{{ item.name }}</option></AppSelect></label><label class="list-control"><span>Prioridade</span><AppSelect v-model="priorityFilter"><option value="">Todas</option><option value="CRÍTICA">Crítica</option><option value="ALTA">Alta</option><option value="NORMAL">Normal</option></AppSelect></label><label class="list-control"><span>Técnico</span><AppSelect searchable v-model="technicianFilter"><option value="">Todos</option><option value="none">Sem técnico</option><option v-for="[id, name] in technicianOptions" :key="id" :value="id">{{ name }}</option></AppSelect></label><label class="list-control"><span>Tipo de serviço</span><AppSelect v-model="typeFilter"><option value="">Todos</option><template v-if="tab === 'rental'"><option value="PRE_RENTAL">Pré-locação</option><option value="POST_RENTAL">Pós-locação</option></template><template v-else><option value="CORRECTIVE">Corretiva</option><option value="PREVENTIVE">Preventiva</option><option value="SCHEDULED">Revisão programada</option></template></AppSelect></label></div>
-        <template v-if="tab === 'rental'"><div class="table-wrap maintenance-rental-table"><table><thead><tr><th>Locação</th><th>Cliente</th><th>Período</th><th>Equipamentos</th><th>Ordens</th><th>Situação</th><th class="right">Ações</th></tr></thead><tbody><template v-for="group in rentalGroupRows" :key="group.key"><tr><td><strong>{{ group.number }}</strong></td><td>{{ group.customer || 'Não informado' }}</td><td>{{ group.startDate ? shortDate(group.startDate) : '—' }}<small v-if="group.endDate">até {{ shortDate(group.endDate) }}</small></td><td>{{ group.equipmentSummary }}</td><td><strong>{{ group.orders.length }} OS</strong><small>{{ group.openCount }} em aberto</small></td><td><StatusBadge :value="group.status" :label="rentalStatusLabel(group.status)" /></td><td class="right"><button type="button" class="icon-btn" :aria-expanded="expandedRentalGroup === group.key" :aria-label="expandedRentalGroup === group.key ? 'Ocultar ordens da locação' : 'Mostrar ordens da locação'" @click="expandedRentalGroup = expandedRentalGroup === group.key ? null : group.key"><component :is="expandedRentalGroup === group.key ? EyeOff : Eye" :size="18" /></button></td></tr><tr v-if="expandedRentalGroup === group.key" class="maintenance-expanded-row"><td colspan="7"><MaintenanceOrdersTable :orders="group.orders" @open="openOrder" /></td></tr></template><tr v-if="!rentalGroups.length"><td colspan="7" class="empty-cell">Nenhuma locação encontrada com estes filtros.</td></tr></tbody></table></div><PaginationBar v-model="rentalGroupPage" :total="rentalGroups.length" /></template>
+        <header class="list-toolbar list-controls maintenance-list-toolbar"><label class="list-control list-search"><span>Pesquisar</span><span class="search-box"><Search :size="17" /><input v-model="search" type="search" :placeholder="tab === 'rental' ? 'Locação, cliente, equipamento ou OS' : 'OS, equipamento ou técnico'" aria-label="Pesquisar manutenção" /></span></label><label class="list-control"><span>Etapa</span><AppSelect v-model="queue"><option v-for="item in queueTabs" :key="item.key" :value="item.key">{{ item.label }} ({{ item.count }})</option></AppSelect></label><ListOrdering v-model="ordering" :options="sortOptions" /><div class="filter-meta"><span class="result-count">{{ tab === 'rental' ? `${rentalGroups.length} locação(ões)` : `${filteredOrders.length} OS` }}</span><div class="maintenance-filter-actions"><button type="button" class="btn secondary" :aria-expanded="moreFilters" @click="moreFilters = !moreFilters">{{ moreFilters ? 'Menos filtros' : 'Mais filtros' }}<span v-if="advancedFilterCount" class="filter-badge">{{ advancedFilterCount }}</span></button><button v-if="hasFilters" type="button" class="btn secondary" @click="clearFilters">Limpar filtros</button></div></div></header><div v-if="moreFilters" class="list-controls maintenance-more-filters"><label class="list-control"><span>Equipamento</span><AppSelect searchable v-model="equipmentFilter"><option value="">Todos</option><option v-for="item in equipmentOptions" :key="item.id" :value="item.id">{{ item.name }}</option></AppSelect></label><label class="list-control"><span>Prioridade</span><AppSelect v-model="priorityFilter"><option value="">Todas</option><option value="CRÍTICA">Crítica</option><option value="ALTA">Alta</option><option value="NORMAL">Normal</option></AppSelect></label><label class="list-control"><span>Técnico</span><AppSelect searchable v-model="technicianFilter"><option value="">Todos</option><option value="none">Sem técnico</option><option v-for="[id, name] in technicianOptions" :key="id" :value="id">{{ name }}</option></AppSelect></label><label class="list-control"><span>Tipo de serviço</span><AppSelect v-model="typeFilter"><option value="">Todos</option><template v-if="tab === 'rental'"><option value="PRE_RENTAL">Pré-locação</option><option value="POST_RENTAL">Pós-locação</option></template><template v-else><option value="CORRECTIVE">Corretiva</option><option value="PREVENTIVE">Preventiva</option><option value="SCHEDULED">Revisão programada</option><option value="PRE_RENTAL">Pré-locação</option><option value="POST_RENTAL">Pós-locação</option></template></AppSelect></label></div>
+        <template v-if="tab === 'rental'"><div class="table-wrap maintenance-rental-table"><table><thead><tr><th>Locação</th><th>Cliente</th><th>Período</th><th>Equipamentos</th><th>Ordens</th><th>Situação</th><th class="right">Ações</th></tr></thead><tbody><template v-for="group in rentalGroupRows" :key="group.key"><tr><td><strong>{{ group.number }}</strong></td><td>{{ group.customer || 'Não informado' }}</td><td>{{ group.startDate ? shortDate(group.startDate) : '—' }}<small v-if="group.endDate">até {{ shortDate(group.endDate) }}</small></td><td>{{ group.equipmentSummary }}</td><td><strong>{{ group.orders.length }} OS</strong><small>{{ group.openCount }} em aberto</small></td><td><StatusBadge :value="group.status" :label="rentalStatusLabel(group.status)" /></td><td class="right"><button type="button" class="icon-btn" :aria-expanded="expandedRentalGroup === group.key" :aria-label="expandedRentalGroup === group.key ? 'Ocultar ordens da locação' : 'Mostrar ordens da locação'" @click="expandedRentalGroup = expandedRentalGroup === group.key ? null : group.key"><component :is="expandedRentalGroup === group.key ? EyeOff : Eye" :size="18" /></button></td></tr><tr v-if="expandedRentalGroup === group.key" class="maintenance-expanded-row"><td colspan="7"><MaintenanceOrdersTable :orders="group.orders" @open="openRentalInspection" /></td></tr></template><tr v-if="!rentalGroups.length"><td colspan="7" class="empty-cell">Nenhuma locação encontrada com estes filtros.</td></tr></tbody></table></div><PaginationBar v-model="rentalGroupPage" :total="rentalGroups.length" /></template>
         <MaintenanceOrdersTable v-else :orders="filteredOrders" @open="openOrder" />
       </section>
 
       <details v-if="tab === 'workshop' || categoryPlans.length" :open="plansExpanded" class="panel list-panel maintenance-plan-details" @toggle="plansExpanded = $event.target.open"><summary><span><CalendarDays :size="18" /><strong>{{ tab === 'rental' ? 'Planos ligados à locação' : 'Planos de revisão periódica' }}</strong></span><b>{{ categoryPlans.length }} plano(s)</b></summary>
         <div v-if="tab === 'workshop' && can('maintenance.manage')" class="maintenance-plan-toolbar"><span>Cadastre o intervalo de um equipamento. Ao vencer, uma OS preventiva agendada será criada automaticamente.</span><button class="btn secondary" @click="openPlan()"><Plus :size="16" />Novo plano periódico</button></div>
         <div class="table-wrap maintenance-plans-table"><table><thead><tr><th>Plano</th><th>Equipamento</th><th>Periodicidade</th><th>Próxima data</th><th>Próximo uso</th><th>Situação</th><th class="right">Ações</th></tr></thead><tbody>
-          <tr v-for="plan in planRows" :key="plan.id"><td><div><strong>{{ plan.name }}</strong><small>{{ plan.maintenance_type_label }}<template v-if="plan.criticality_label"> · {{ plan.criticality_label }}</template><template v-if="plan.active === false"> · Inativo</template></small></div></td><td>{{ plan.equipment_name }}</td><td>{{ plan.interval_days ? `A cada ${plan.interval_days} dias` : 'Por data/uso' }}</td><td>{{ plan.due_date ? shortDate(plan.due_date) : 'Sem data' }}</td><td>{{ plan.due_usage_hours != null ? `${formatNumber(plan.due_usage_hours)} h` : 'Não definido' }}</td><td><StatusBadge :value="plan.alert_status" :label="({ OK: 'Em dia', UPCOMING: 'Próxima', OVERDUE: 'Vencida', CRITICAL: 'Crítica' })[plan.alert_status]" /></td><td class="right"><button type="button" class="icon-btn" :aria-label="`Abrir plano ${plan.name}`" :title="`Abrir plano ${plan.name}`" @click="openPlan(plan)"><Eye :size="18" /></button></td></tr>
+          <tr v-for="plan in planRows" :key="plan.id"><td><div><strong>{{ plan.name }}</strong><small>{{ plan.maintenance_type_label }}<template v-if="plan.criticality_label"> · {{ plan.criticality_label }}</template><template v-if="plan.active === false"> · Inativo</template></small></div></td><td>{{ plan.equipment_name }}</td><td>{{ plan.interval_days ? `A cada ${plan.interval_days} dias` : 'Por data/uso' }}</td><td>{{ plan.due_date ? shortDate(plan.due_date) : 'Sem data' }}</td><td>{{ plan.due_usage_hours != null ? `${formatNumber(plan.due_usage_hours)} h` : 'Não definido' }}</td><td><StatusBadge :value="plan.alert_status" :label="({ OK: 'Em dia', UPCOMING: 'Próxima', OVERDUE: 'Vencida', CRITICAL: 'Crítica' })[plan.alert_status]" /></td><td class="right"><button v-if="tab === 'workshop' && activePlanOrders.has(plan.id)" type="button" class="icon-btn" :aria-label="`Abrir atendimento do plano ${plan.name}`" title="Abrir atendimento" @click="openOrder(activePlanOrders.get(plan.id))"><Wrench :size="17" /></button><button type="button" class="icon-btn" :aria-label="`Abrir plano ${plan.name}`" :title="`Abrir plano ${plan.name}`" @click="openPlan(plan)"><Eye :size="18" /></button></td></tr>
           <tr v-if="!categoryPlans.length"><td colspan="7" class="empty-cell">Nenhum plano cadastrado.</td></tr>
         </tbody></table></div><PaginationBar v-model="planPage" :total="categoryPlans.length" />
       </details>
@@ -505,16 +513,25 @@ const { page: rentalGroupPage, items: rentalGroupRows } = usePagination(rentalGr
 
 
 
+    <RentalInspectionModal
+      v-if="modal === 'rental-inspection' && editing"
+      :key="editing.id"
+      :order="editing"
+      :refresh-order="refreshInspectionOrder"
+      @close="modal = null"
+      @open-repair="openRepair"
+    />
+
     <ModalDialog v-if="modal === 'order' && editing" :title="`${orderEditable ? 'Atendimento' : 'Consulta'} · ${editing.number}`" wide @close="modal = null; orderSession += 1; error = ''">
       <form class="service-order-form order-wizard" novalidate @submit.prevent="orderStep < 3 ? nextOrderStep() : finishOrder()">
         <nav class="quote-wizard-nav order-wizard-nav" aria-label="Etapas do atendimento">
-          <button v-for="(title, index) in orderSteps" :key="title" type="button" :disabled="busy || inspectionEditor?.busy" :class="{ active: orderStep === index, completed: orderStep > index }" :aria-current="orderStep === index ? 'step' : undefined" @click="orderStep = index; error = ''"><b>{{ index + 1 }}</b><span>{{ title }}</span></button>
+          <button v-for="(title, index) in orderSteps" :key="title" type="button" :disabled="busy" :class="{ active: orderStep === index, completed: orderStep > index }" :aria-current="orderStep === index ? 'step' : undefined" @click="orderStep = index; error = ''"><b>{{ index + 1 }}</b><span>{{ title }}</span></button>
         </nav>
         <section v-show="orderStep === 0" class="order-wizard-section">
           <header class="order-context"><div><span class="eyebrow">{{ editing.number }}</span><h3>{{ editing.equipment_name }}</h3><p>{{ editing.maintenance_type_label }}<template v-if="editing.rental_quote_number"> · {{ editing.rental_quote_number }}</template></p></div><StatusBadge :value="editing.status" :label="editing.status_label" /></header>
           <div class="form-field"><span class="order-readout-label">Solicitação</span><div class="order-readout order-readout-multiline">{{ editing.symptoms }}</div></div>
           <div v-if="editing.plan_due_date" class="order-readout">{{ editing.plan_name }} · vencimento em {{ shortDate(editing.plan_due_date) }}</div>
-          <p v-if="inspectionControlsClosure" class="inspection-flow-hint">O checklist desta OS controla a liberação do equipamento. Conclua a inspeção na etapa 3.</p>
+          <p v-if="inspectionControlsClosure" class="inspection-flow-hint">Após registrar o reparo, volte ao checklist da locação para refazer a inspeção.</p>
           <div v-if="can('media.view')" class="maintenance-order-tools"><button type="button" class="btn secondary" @click="openMedia(editing.equipment)"><Files :size="16" />Mídias do equipamento</button></div>
         </section>
         <section v-show="orderStep === 1" class="order-wizard-section">
@@ -536,11 +553,14 @@ const { page: rentalGroupPage, items: rentalGroupRows } = usePagination(rentalGr
           <AIConsultPanel v-if="orderEditable && canUseAI()" :equipment-id="editing.equipment" :order="editing" :initial-symptoms="editing.symptoms" @applied="onAiApplied" />
         </section>
         <section v-show="orderStep === 2" class="order-wizard-section">
-          <h3>{{ editing.rental_inspection ? (editing.maintenance_type === 'POST_RENTAL' ? 'Checklist de devolução' : 'Checklist pré-locação') : 'Checklist do atendimento' }}</h3>
+          <h3>{{ editing.rental_inspection ? 'Inspeção de origem' : 'Checklist do atendimento' }}</h3>
           <p v-if="checklistLoading" role="status">Carregando checklist...</p>
           <div v-else-if="checklistError" class="error-message" role="alert">{{ checklistError }}<button type="button" class="btn secondary" @click="loadOrderChecklist(editing)">Tentar novamente</button></div>
-          <RentalInspectionModal v-if="inspectionContext" :key="editing.id" ref="inspectionEditor" embedded :quote="inspectionContext.quote" :type="inspectionContext.type" :initial-id="inspectionContext.initialId" :before-save="saveOrderProgress" :after-save="inspectionChanged" />
-          <template v-else-if="!editing.rental_inspection && !checklistLoading && !checklistError">
+          <div v-if="editing.rental_inspection" class="maintenance-order-tools">
+            <button type="button" class="btn secondary" @click="openRentalInspection(editing)">Consultar checklist da locação</button>
+            <button v-if="can('media.view')" type="button" class="btn secondary" @click="openMedia(editing.equipment, true)"><Files :size="16" />Fotos e documentos desta OS</button>
+          </div>
+          <template v-else-if="!checklistLoading && !checklistError">
             <p class="muted-text">{{ orderActivities.filter(item => item.completed).length }} de {{ orderActivities.length }} verificações concluídas. O progresso será salvo com o atendimento.</p>
             <div v-if="orderActivities.length" class="workshop-checklist"><label v-for="(item, index) in orderActivities" :key="item.id || index" class="check-line"><input v-model="item.completed" type="checkbox" :disabled="!orderEditable || busy" /><span>{{ item.description }}</span></label></div>
             <p v-else class="muted-text">Esta OS não possui pontos de checklist registrados.</p>
@@ -549,11 +569,11 @@ const { page: rentalGroupPage, items: rentalGroupRows } = usePagination(rentalGr
         </section>
         <section v-show="orderStep === 3" class="order-wizard-section quote-review">
           <h3>Revisão do atendimento</h3><dl><div><dt>Equipamento</dt><dd>{{ editing.equipment_name }}</dd></div><div><dt>Técnico</dt><dd>{{ technicians.find(item => String(item.id) === String(orderForm.technician))?.full_name || 'Sem técnico' }}</dd></div><div><dt>Situação</dt><dd><StatusBadge :value="orderForm.status" /></dd></div><div v-if="editing.rental_inspection"><dt>Inspeção</dt><dd>{{ ({ PENDING: 'Pendente', APPROVED: 'Aprovada', APPROVED_WITH_NOTES: 'Aprovada com ressalvas', BLOCKED: 'Impedida' })[editing.inspection_result] || 'Sem resultado' }}</dd></div><div v-else><dt>Checklist</dt><dd>{{ orderActivities.filter(item => item.completed).length }}/{{ orderActivities.length }} verificações</dd></div><div><dt>Diagnóstico</dt><dd class="preserve-lines">{{ orderForm.diagnosis || 'Não informado' }}</dd></div><div><dt>Testes finais</dt><dd class="preserve-lines">{{ orderForm.final_tests || 'Não informados' }}</dd></div></dl>
-          <p v-if="inspectionControlsClosure" class="muted-text">A conclusão e a liberação são registradas pelo checklist da etapa 3.</p>
+          <p v-if="inspectionControlsClosure" class="muted-text">O equipamento é liberado pelo checklist da locação.</p>
           <button v-if="orderEditable && !editing.rental_inspection && !editing.plan_due_date" type="button" class="btn secondary" @click="requestDelete('order', editing)"><Trash2 :size="15" />Excluir OS</button>
         </section>
         <div v-if="error" class="error-message" role="alert">{{ error }}</div>
-        <div class="modal-actions"><button v-if="orderStep > 0" type="button" class="btn secondary" :disabled="busy || inspectionEditor?.busy" @click="orderStep -= 1; error = ''">Voltar</button><button v-if="orderEditable && orderStep < 3" type="button" class="btn secondary" :disabled="busy || checklistLoading || inspectionEditor?.busy" @click="saveOrderProgress">Salvar andamento</button><span class="spacer" /><button v-if="orderStep < 3" type="button" class="btn primary" :disabled="busy || inspectionEditor?.busy" @click="nextOrderStep">Continuar</button><button v-else-if="orderEditable" class="btn primary" :disabled="busy || checklistLoading || inspectionEditor?.busy">{{ busy ? 'Salvando...' : 'Salvar atendimento' }}</button><button v-else type="button" class="btn secondary" :disabled="inspectionEditor?.busy" @click="modal = null; error = ''">Concluir consulta</button></div>
+        <div class="modal-actions"><button v-if="orderStep > 0" type="button" class="btn secondary" :disabled="busy" @click="orderStep -= 1; error = ''">Voltar</button><button v-if="orderEditable && orderStep < 3" type="button" class="btn secondary" :disabled="busy || checklistLoading" @click="saveOrderProgress">Salvar andamento</button><span class="spacer" /><button v-if="orderStep < 3" type="button" class="btn primary" :disabled="busy" @click="nextOrderStep">Continuar</button><button v-else-if="orderEditable" class="btn primary" :disabled="busy || checklistLoading">{{ busy ? 'Salvando...' : 'Salvar atendimento' }}</button><button v-else type="button" class="btn secondary" @click="modal = null; error = ''">Concluir consulta</button></div>
       </form>
     </ModalDialog>
 

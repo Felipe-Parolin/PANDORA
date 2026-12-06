@@ -9,6 +9,8 @@ import PaginationBar from './components/PaginationBar.vue'
 import ListOrdering from './components/ListOrdering.vue'
 import ListToolbar from './components/ListToolbar.vue'
 import router from './router'
+import '@fontsource-variable/dm-sans'
+import '@fontsource-variable/manrope'
 import './styles.css'
 
 createApp(App).component('SuccessNotice', SuccessNotice).component('AppInput', AppInput).component('AppSelect', AppSelect).component('AppDateTime', AppDateTime).component('GeneralError', GeneralError).component('PaginationBar', PaginationBar).component('ListOrdering', ListOrdering).component('ListToolbar', ListToolbar).use(router).mount('#app')

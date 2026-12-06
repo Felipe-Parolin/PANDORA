@@ -63,53 +63,52 @@ test('OS de oficina: checklist do plano tem progresso persistente e bloqueia con
   assert.equal(await state.saveOrderProgress(), true)
 })
 
-test('OS de locação: inspeção encerra a OS sem reenviar status antigo nem perder diagnóstico', async t => {
-  const initial = order({ rental_inspection: 7, rental_quote_id: 9, rental_quote_status: 'APPROVED', maintenance_type: 'PRE_RENTAL', inspection_result: 'PENDING' })
-  let current = initial
+test('OS de locação abre o checklist direto; avaria mantém o reparo acessível na oficina', async t => {
+  const initial = order({ rental_inspection: 7, rental_quote_id: 9, rental_quote_status: 'RETURNED', maintenance_type: 'POST_RENTAL', inspection_result: 'PENDING' })
+  const repair = { ...initial, rental_repair: true, status: 'IN_PROGRESS', inspection_result: 'BLOCKED' }
   const writes = []
   const { state } = mountView(t, 'MaintenanceView', {
-    fetchAll: async url => ({ data: url === '/service-orders/' ? [current] : [] }),
-    api: { post: async () => ({ data: {} }), get: async () => ({ data: { id: 9, status: 'APPROVED' } }), patch: async (url, data) => { writes.push(data); current = { ...current, ...data }; return { data: current } } },
-  }); await flush()
-  state.openOrder(initial); await flush()
-  assert.equal(state.inspectionContext.initialId, 7)
-  state.orderForm.diagnosis = 'Conferido pelo técnico'
-  assert.equal(await state.saveOrderProgress(), true)
-  assert.equal('released' in writes[0], false)
-  current = { ...current, status: 'COMPLETED', inspection_result: 'APPROVED', released: true, final_tests: 'Checklist aprovado.' }
-  await state.inspectionChanged()
-  assert.equal(state.orderForm.status, 'COMPLETED')
-  assert.equal(state.orderEditable, false)
-  assert.equal(state.orderForm.diagnosis, 'Conferido pelo técnico')
-  await state.saveOrderProgress()
-  assert.equal(writes.length, 1)
+    api: {
+      post: async () => ({ data: {} }),
+      get: async url => {
+        assert.equal(url, '/service-orders/1/')
+        return { data: repair }
+      },
+      patch: async (...args) => { writes.push(args) },
+    },
+  })
+  await flush()
+  state.orders = [initial]
+  state.openRentalInspection(initial)
+  assert.equal(state.modal, 'rental-inspection')
+  assert.equal(state.editing.rental_inspection, 7)
+  assert.deepEqual(state.workshopOrders, [])
+  await state.refreshInspectionOrder(1)
+  assert.equal(state.editing.inspection_result, 'BLOCKED')
+  assert.equal(state.rentalOrders.length, 1)
+  assert.equal(state.workshopOrders.length, 1)
+  assert.deepEqual(writes, [])
+  state.openRepair(state.editing)
+  assert.equal(state.tab, 'workshop')
+  assert.equal(state.modal, 'order')
+  assert.deepEqual(state.orderSteps, ['Chamado', 'Atendimento', 'Checklist e evidências', 'Revisão'])
 })
 
-test('OS: resposta de checklist antigo não substitui o próximo atendimento e consulta não escreve', async t => {
+test('OS: a resposta de um checklist antigo não substitui a ordem aberta depois', async t => {
   let resolve
-  const { state } = mountView(t, 'MaintenanceView', { api: { post: async () => ({ data: {} }), get: () => new Promise(done => { resolve = done }) } }); await flush()
-  state.openOrder(order({ rental_inspection: 7, rental_quote_id: 9, maintenance_type: 'PRE_RENTAL' }))
+  const { state } = mountView(t, 'MaintenanceView', { api: { post: async () => ({ data: {} }), get: () => new Promise(done => { resolve = done }) } })
+  await flush()
+  state.openOrder(order())
   state.openOrder(order({ id: 2, activities: [{ id: 10, description: 'Novo', completed: true }] }))
-  resolve({ data: { id: 9 } }); await flush()
-  assert.equal(state.inspectionContext, null)
+  resolve({ data: { checklist: ['Antigo'] } })
+  await flush()
   assert.equal(state.orderActivities[0].description, 'Novo')
-  const readonly = mountView(t, 'MaintenanceView', { can: () => false }); await flush()
-  readonly.state.openOrder(order({ activities: [{ description: 'Conferir', completed: false }] })); await flush()
+  const readonly = mountView(t, 'MaintenanceView', { can: () => false })
+  await flush()
+  readonly.state.openOrder(order({ activities: [{ description: 'Conferir', completed: false }] }))
+  await flush()
   assert.equal(readonly.state.orderEditable, false)
   assert.equal(await readonly.state.saveOrderProgress(), true)
-})
-
-test('OS: continuar salva inspeção alterada e permanece no checklist quando ela falha', async t => {
-  const { state } = mountView(t, 'MaintenanceView'); await flush()
-  state.orderStep = 2
-  let saves = 0
-  state.inspectionEditor = { editable: true, hasChanges: true, save: async () => { saves++; return false } }
-  await state.nextOrderStep()
-  assert.equal(state.orderStep, 2)
-  state.inspectionEditor.save = async () => { saves++; return true }
-  await state.nextOrderStep()
-  assert.equal(state.orderStep, 3)
-  assert.equal(saves, 2)
 })
 
 test('orçamento: item com OS pendente não impede negociar com outro equipamento; aprovação continua bloqueada', async t => {

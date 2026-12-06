@@ -1,21 +1,40 @@
 <script setup>
 import { ref } from 'vue'
-import { useRouter } from 'vue-router'
-import { ArrowRight, Eye, EyeOff } from 'lucide-vue-next'
-import { apiError, login } from '../services/api'
+import { useRoute, useRouter } from 'vue-router'
+import { ArrowRight, Eye, EyeOff, LogOut } from 'lucide-vue-next'
+import { apiError, auth, canAny, login, logout } from '../services/api'
+import { modules } from '../router/navigation'
+import { internalPath } from '../router/redirect'
 
 const router = useRouter()
+const route = useRoute()
 const email = ref('')
 const password = ref('')
 const show = ref(false)
 const loading = ref(false)
 const error = ref('')
+
 async function submit() {
   if (loading.value) return
-  loading.value = true; error.value = ''
-  try { await login(email.value.trim(), password.value); router.push('/') }
-  catch (e) { error.value = apiError(e) }
-  finally { loading.value = false }
+  loading.value = true
+  error.value = ''
+  try {
+    await login(email.value.trim(), password.value)
+    password.value = ''
+    if (modules.some(item => canAny(item.permission))) await router.replace(internalPath(route.query.next))
+  } catch (exception) {
+    error.value = apiError(exception)
+  } finally {
+    loading.value = false
+  }
+}
+
+async function signOut() {
+  try {
+    await logout()
+  } catch (exception) {
+    error.value = apiError(exception)
+  }
 }
 </script>
 
@@ -27,7 +46,12 @@ async function submit() {
       <footer>Mazzi Materiais de Construção</footer>
     </section>
     <section class="login-access">
-    <form class="login-card" :aria-busy="loading" aria-labelledby="login-title" @submit.prevent="submit">
+    <div v-if="auth.user" class="login-card">
+      <header><span class="eyebrow">ACESSO AO SISTEMA</span><h1>Acesso pendente</h1><p>Peça ao administrador acesso aos módulos do PANDORA.</p></header>
+      <p v-if="error" class="error-message" role="alert">{{ error }}</p>
+      <button type="button" class="btn secondary" @click="signOut"><LogOut :size="17" /> Sair da conta</button>
+    </div>
+    <form v-else class="login-card" :aria-busy="loading" aria-labelledby="login-title" @submit.prevent="submit">
       <header><span class="eyebrow">ACESSO AO SISTEMA</span><h1 id="login-title">Entrar no PANDORA</h1><p>Informe seu e-mail e sua senha.</p></header>
       <div class="form-field"><label for="login-email">E-mail<span class="required-mark" aria-hidden="true"> *</span></label><input id="login-email" v-model="email" type="email" autocomplete="username" autocapitalize="none" spellcheck="false" placeholder="seu@email.com" :disabled="loading" required /></div>
       <div class="form-field"><label for="login-password">Senha<span class="required-mark" aria-hidden="true"> *</span></label><div class="password-field"><input id="login-password" v-model="password" :type="show ? 'text' : 'password'" autocomplete="current-password" :disabled="loading" required /><button type="button" :aria-label="show ? 'Ocultar senha' : 'Mostrar senha'" :aria-pressed="show" :disabled="loading" @click="show = !show"><component :is="show ? EyeOff : Eye" :size="19" /></button></div></div>

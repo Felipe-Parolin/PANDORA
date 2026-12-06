@@ -1,4 +1,5 @@
 from rest_framework import serializers
+from rest_framework.reverse import reverse
 from .models import Equipment, EquipmentCategory, MediaAsset
 
 
@@ -35,12 +36,10 @@ class EquipmentSerializer(serializers.ModelSerializer):
         fields = "__all__"
 
     def get_photo_url(self, obj):
-        photos = [item for item in obj.media.all() if item.category == MediaAsset.Category.PHOTO and item.file]
-        if not photos:
+        if obj.primary_photo() is None:
             return None
-        url = photos[0].file.url
-        request = self.context.get("request")
-        return request.build_absolute_uri(url) if request else url
+        return reverse("equipment-photo", args=[obj.pk], request=self.context.get("request"))
+
 
 
 class MediaAssetSerializer(serializers.ModelSerializer):
@@ -50,12 +49,13 @@ class MediaAssetSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = MediaAsset
+        extra_kwargs = {"file": {"use_url": False}}
         fields = "__all__"
         read_only_fields = ("uploaded_by",)
 
     def get_file_url(self, obj):
         request = self.context.get("request")
-        return request.build_absolute_uri(obj.file.url) if request and obj.file else None
+        return reverse("media-content", args=[obj.pk], request=request) if obj.file else None
 
     def validate(self, attrs):
         links = [attrs.get(name, getattr(self.instance, name, None)) for name in ("equipment", "service_order", "rental_quote", "rental_inspection")]

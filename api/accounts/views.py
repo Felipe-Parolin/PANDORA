@@ -1,9 +1,9 @@
 from django.db.models import Count
 from rest_framework.decorators import action
+from rest_framework.exceptions import ValidationError
 from rest_framework.generics import RetrieveAPIView
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
-from rest_framework.exceptions import ValidationError
 from rest_framework.viewsets import ModelViewSet
 from rest_framework_simplejwt.views import TokenObtainPairView
 
@@ -11,10 +11,12 @@ from .acl import PERMISSION_CATALOG
 from .models import AccessGroup, User
 from .permissions import ACLPermission
 from .serializers import AccessGroupSerializer, EmailTokenObtainPairSerializer, UserSerializer
+from .session import LoginThrottle
 
 
 class EmailTokenObtainPairView(TokenObtainPairView):
     serializer_class = EmailTokenObtainPairSerializer
+    throttle_classes = [LoginThrottle]
 
 
 class CurrentUserView(RetrieveAPIView):

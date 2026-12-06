@@ -6,7 +6,7 @@ from django.test import TestCase
 from django.utils import timezone
 from rest_framework.test import APIClient
 
-from accounts.models import User
+from accounts.models import AccessGroup, User
 from assets.models import Equipment, EquipmentCategory
 from customers.models import Customer
 from rentals.models import RentalInspection, RentalItem, RentalQuote
@@ -46,7 +46,11 @@ class TransportFlowTests(TestCase):
         listed = self.client.get("/api/transport-tasks/")
         self.assertEqual(listed.status_code, 200, listed.data)
         tasks = listed.data["results"] if isinstance(listed.data, dict) else listed.data
-        self.assertTrue(any(task["id"] == outbound.pk and task["complement"] == "Portão lateral" for task in tasks))
+        self.assertTrue(any(task["id"] == outbound.pk and task["customer_id"] == self.customer.pk and task["complement"] == "Portão lateral" for task in tasks))
+        self.assertEqual(next(task for task in tasks if task["id"] == outbound.pk)["planning_item_ids"], [])
+        response = self.client.patch(f"/api/transport-tasks/{outbound.pk}/", {"vehicle": self.vehicle.pk}, format="json")
+        self.assertEqual(response.status_code, 400, response.data)
+        self.assertIn("rental_item_ids", response.data)
         self.assertEqual(self.client.post(f"/api/transport-tasks/{outbound.pk}/start/").status_code, 400)
         self.assertEqual(self.client.post(f"/api/rental-quotes/{self.quote.pk}/deliver/").status_code, 400)
 
@@ -67,6 +71,7 @@ class TransportFlowTests(TestCase):
             {"vehicle": self.vehicle.pk, "driver": self.sales.pk, "scheduled_at": when}, format="json",
         )
         self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(response.data["planning_item_ids"], [outbound.rental_items.get().pk])
         self.assertEqual(self.client.post(f"/api/transport-tasks/{outbound.pk}/start/").status_code, 200)
         self.assertEqual(self.client.post(f"/api/rental-quotes/{self.quote.pk}/deliver/").status_code, 400)
         self.assertEqual(self.client.post(f"/api/transport-tasks/{outbound.pk}/complete/").status_code, 200)
@@ -105,7 +110,8 @@ class TransportFlowTests(TestCase):
         self.assertEqual(response.status_code, 204)
         self.vehicle = Vehicle.objects.create(plate="DEF2G34", brand="Fiat", model="Strada")
         outbound = TransportTask.objects.get(quote=self.quote, leg=TransportTask.Leg.DELIVERY)
-        self.client.patch(f"/api/transport-tasks/{outbound.pk}/", {"vehicle": self.vehicle.pk}, format="json")
+        outbound.vehicle = self.vehicle
+        outbound.save(update_fields=("vehicle",))
         response = self.client.delete(f"/api/vehicles/{self.vehicle.pk}/")
         self.assertEqual(response.status_code, 409)
 
@@ -132,3 +138,28 @@ class DayPlanLoadProfileTests(SimpleTestCase):
         profile = _load_profile([self.stop("DELIVERY", 300), self.stop("DELIVERY", 300)], 500)
         self.assertTrue(profile["overloaded"])
         self.assertEqual(profile["remaining_kg"], -100)
+
+
+class RouteGeometryTests(TestCase):
+    def test_route_geometry_validates_access_and_coordinates(self):
+        from unittest.mock import patch
+
+        csrf_free_client = APIClient()
+        url = "/api/logistics/route-geometry/"
+        request = {"points": [[-22.17, -47.38], [-22.19, -47.40]]}
+        self.assertEqual(csrf_free_client.post(url, request, format="json").status_code, 401)
+        group = AccessGroup.objects.create(name="Rotas", permissions=["logistics.view"])
+        driver = User.objects.create_user("route@example.invalid", "test", full_name="Motorista", access_group=group)
+        csrf_free_client.force_authenticate(driver)
+        invalid = {"points": [[200, -47.38], [-22.19, -47.40]]}
+        with patch("logistics.views.road_geometry", return_value=request["points"]) as geometry:
+            self.assertEqual(csrf_free_client.post(url, invalid, format="json").status_code, 400)
+            geometry.assert_not_called()
+            response = csrf_free_client.post(url, request, format="json")
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.data["coordinates"], request["points"])
+            geometry.assert_called_once_with(request["points"])
+        group.permissions = ["assets.view"]
+        group.save()
+        driver.refresh_from_db()
+        self.assertEqual(csrf_free_client.post(url, request, format="json").status_code, 403)
