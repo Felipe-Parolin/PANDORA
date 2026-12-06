@@ -188,7 +188,7 @@ def generate_purchase_recommendations(user, lookback_days=180, equipment_id=None
         title = f"Avaliar aquisição de {equipment.name} ({equipment.internal_code})"
         reason = purchase_reason(demand_count, maintenance_count, downtime_days, lookback_days, recovered_revenue)
         summary = reason
-        rationale = "A receita potencial considera apenas solicitações não atendidas com diária informada. Custos operacionais, sazonalidade, substituição por equipamento equivalente e demanda futura precisam ser validados antes de decidir pela compra."
+        rationale = "A estimativa de receita bruta potencial considera os pedidos não atendidos com diária informada. Para projetar o lucro líquido e avaliar a compra, considere custos operacionais, sazonalidade, equipamentos equivalentes e demanda futura."
         payload = {"equipment_id": equipment.id, "lookback_days": lookback_days, "reason": reason, "demand_count": demand_count,
                    "maintenance_count": maintenance_count, "downtime_days": downtime_days,
                    "purchase_cost": str(cost) if cost is not None else None,
@@ -201,6 +201,18 @@ def generate_purchase_recommendations(user, lookback_days=180, equipment_id=None
             continue
         # O motivo (summary) é calculado; a IA só complementa os pontos de atenção (rationale).
         _, rationale = _ai_explanation("aquisição de equipamento", title, reason, rationale, evidence)
+
+        # A IA pode reformular a justificativa e omitir informações obrigatórias.
+        # Preserve sempre o contexto financeiro calculado pelo backend.
+        mandatory_purchase_context = (
+            "A estimativa de receita bruta potencial considera os pedidos não atendidos "
+            "com diária informada. Para projetar o lucro líquido e avaliar a compra, "
+            "considere custos operacionais, sazonalidade, equipamentos equivalentes "
+            "e demanda futura."
+        )
+        if "receita bruta potencial" not in rationale.casefold():
+            rationale = f"{rationale.rstrip()} {mandatory_purchase_context}"
+
         rec = AIRecommendation.objects.create(kind=AIRecommendation.Kind.EQUIPMENT_PURCHASE, equipment=equipment,
             title=title, summary=summary, rationale=rationale, priority=priority, evidence=evidence,
             suggested_payload=payload, estimated_recoverable_revenue=_money(recovered_revenue),
@@ -269,6 +281,16 @@ def _generate_category_demand_recommendations(user, since, lookback_days, purcha
         rationale = ("Baseada em pedidos reais registrados pelos atendentes. Valide preço de mercado, custo de aquisição, frequência da procura e "
                      "possibilidade de substituir por equipamento equivalente antes de decidir.")
         _, rationale = _ai_explanation("aquisição por pedidos perdidos", title, reason, rationale, evidence)
+
+        # Mantém a informação financeira obrigatória mesmo quando a IA reformula o texto.
+        if "receita bruta potencial" not in rationale.casefold():
+            rationale = (
+                f"{rationale.rstrip()} "
+                "A estimativa de receita bruta potencial depende das diárias informadas "
+                "nos pedidos não atendidos. Ela não representa lucro líquido; considere "
+                "custos operacionais, sazonalidade e demanda futura antes de decidir."
+            )
+
         payload = {"group_key": key, "category_id": items[0].category_id, "requested_item": label, "lookback_days": lookback_days,
                    "reason": reason, "demand_count": count, "maintenance_count": 0, "downtime_days": 0, "requested_units": units,
                    "purchase_cost": str(cost) if cost is not None else None,

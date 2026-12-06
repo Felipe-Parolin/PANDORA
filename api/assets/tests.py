@@ -24,6 +24,8 @@ class EquipmentQRTests(TestCase):
         resolved = self.client.get(f"/api/equipment/resolve-qr/?token={self.equipment.qr_code_token}")
         self.assertEqual(resolved.status_code, 200)
         self.assertEqual(resolved.data["internal_code"], "EQ-QR")
+        for invalid in ("invalid", ""):
+            self.assertEqual(self.client.get("/api/equipment/resolve-qr/", {"token": invalid}).status_code, 404)
 
     def test_equipment_filters_are_applied_on_server(self):
         other = Equipment.objects.create(
@@ -140,3 +142,27 @@ class MediaPreviewTests(TestCase):
         self.assertEqual(b"".join(content.streaming_content), b"documento de teste")
         self.assertEqual(self.client.delete(url).status_code, 204)
         self.assertEqual(self.client.get(f"{url}content/").status_code, 404)
+
+    def test_only_equipment_photos_are_available_from_the_catalog_endpoint(self):
+        MediaAsset.objects.create(
+            name="Foto", category="PHOTO", equipment=self.equipment, uploaded_by=self.user,
+            file=SimpleUploadedFile("foto.png", b"equipment-photo", content_type="image/png"),
+        )
+        document = MediaAsset.objects.create(
+            name="Documento indevidamente classificado como foto", category="PHOTO",
+            equipment=self.equipment, uploaded_by=self.user,
+            file=SimpleUploadedFile("interno.pdf", b"not-an-image", content_type="application/pdf"),
+        )
+        url = f"/api/equipment/{self.equipment.pk}/photo/"
+        self.client.force_authenticate(None)
+        self.assertEqual(self.client.get(url).status_code, 401)
+        self.group.permissions = ["rentals.view"]
+        self.group.save()
+        self.user.refresh_from_db()
+        self.client.force_authenticate(self.user)
+        response = self.client.get(url)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response["Cache-Control"], "private, no-store")
+        self.assertEqual(b"".join(response.streaming_content), b"equipment-photo")
+        self.assertEqual(self.client.get(f"/api/media/{document.pk}/content/").status_code, 403)
+        self.assertEqual(self.client.get(document.file.url).status_code, 404)

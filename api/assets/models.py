@@ -1,6 +1,14 @@
 import uuid
+from pathlib import Path
 from django.core.validators import FileExtensionValidator
 from django.db import models
+
+IMAGE_TYPES = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+}
 
 
 def validate_file_size(value):
@@ -55,6 +63,9 @@ class Equipment(models.Model):
     def __str__(self):
         return f"{self.internal_code} - {self.name}"
 
+    def primary_photo(self):
+        return next((asset for asset in self.media.all() if asset.is_equipment_photo), None)
+
 
 class MediaAsset(models.Model):
     class Category(models.TextChoices):
@@ -81,3 +92,7 @@ class MediaAsset(models.Model):
 
     def __str__(self):
         return self.name
+
+    @property
+    def is_equipment_photo(self):
+        return self.category == self.Category.PHOTO and Path(self.file.name or "").suffix.lower() in IMAGE_TYPES

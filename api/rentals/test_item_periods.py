@@ -69,6 +69,11 @@ class ItemPeriodFlowTests(TestCase):
         self.assertIsNone(availability_reason(self.assets[0],self.today+timedelta(days=2),self.today+timedelta(days=3)))
         self.assertIsNotNone(availability_reason(self.assets[0],self.today,self.today))
 
+        during_second_item = self.today + timedelta(days=2)
+        response = self.client.get("/api/equipment/", {"start_date": during_second_item, "end_date": during_second_item})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual({item["id"] for item in response.data["results"]}, {self.assets[0].pk, self.assets[2].pk})
+
     def test_partial_flow_keeps_other_items_and_closes_only_after_all(self):
         quote=self.create_quote()
         first,second=self.assets[:2]
@@ -142,12 +147,17 @@ class ItemPeriodFlowTests(TestCase):
         first,second=list(quote.items.order_by('pk'))
         task.load_manifest = [first.equipment.internal_code, second.equipment.internal_code]
         task.save(update_fields=('load_manifest',))
+        self.inspect(quote, first.equipment)
+        planning = self.client.get(f'/api/transport-tasks/{task.pk}/').data
+        self.assertEqual(planning['planning_item_ids'], [first.pk])
+        blocked = self.client.patch(f'/api/transport-tasks/{task.pk}/', {'rental_item_ids': [second.pk]}, format='json')
+        self.assertEqual(blocked.status_code, 400, blocked.data)
         response=self.client.patch(f'/api/transport-tasks/{task.pk}/',{'rental_item_ids':[first.pk]},format='json')
         self.assertEqual(response.status_code,200,response.data)
         self.assertEqual(quote.transport_tasks.filter(leg='DELIVERY').count(),2)
         task.refresh_from_db(); self.assertEqual([line.pk for line in task_items(task)],[first.pk])
         self.assertEqual(task.load_manifest,[first.equipment.internal_code])
-        self.inspect(quote,self.assets[0]); self.inspect(quote,self.assets[1])
+        self.inspect(quote, second.equipment)
         vehicle=Vehicle.objects.create(plate='ABC1D23',brand='Teste',model='Teste',capacity_kg=100)
         response=self.client.patch(f'/api/transport-tasks/{task.pk}/',{'vehicle':vehicle.pk,'driver':self.user.pk,'scheduled_at':timezone.now().isoformat()},format='json')
         self.assertEqual(response.status_code,200,response.data)

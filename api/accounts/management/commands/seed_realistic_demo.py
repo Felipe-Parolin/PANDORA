@@ -230,8 +230,9 @@ class Command(BaseCommand):
         for item in equipment.values():
             refresh_equipment_status(item)
 
-        from accounts.demo_scenarios import expand_demo
+        from accounts.demo_scenarios import expand_demo, seed_route_scenarios
         expand_demo(people, customers, categories, equipment, vehicles, today, self.stdout)
+        seed_route_scenarios(people, customers, equipment, vehicles, today)
 
         self.stdout.write(self.style.SUCCESS(
             f"Base fictícia pronta: {Customer.objects.count()} clientes, {Equipment.objects.count()} equipamentos, "

@@ -30,6 +30,27 @@ class Vehicle(models.Model):
         return f"{self.plate} · {self.model}"
 
 
+class RoutePlan(models.Model):
+    class Source(models.TextChoices):
+        RULES = "RULES", "Planejamento automático"
+        AI = "AI", "Apoio da IA"
+
+    driver = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="route_plans")
+    vehicle = models.ForeignKey(Vehicle, on_delete=models.PROTECT, related_name="route_plans")
+    created_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="created_route_plans")
+    starts_at = models.DateTimeField()
+    ends_at = models.DateTimeField()
+    source = models.CharField(max_length=5, choices=Source.choices)
+    original_schedule = models.JSONField(default=dict)
+    accepted_at = models.DateTimeField(null=True, blank=True)
+    cancelled_at = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ("starts_at", "pk")
+        constraints = [models.CheckConstraint(condition=models.Q(ends_at__gt=models.F("starts_at")), name="route_plan_valid_interval")]
+
+
 class TransportTask(models.Model):
     class Leg(models.TextChoices):
         DELIVERY = "DELIVERY", "Entrega"
@@ -46,6 +67,7 @@ class TransportTask(models.Model):
     status = models.CharField(max_length=16, choices=Status.choices, default=Status.PLANNED)
     vehicle = models.ForeignKey(Vehicle, on_delete=models.PROTECT, null=True, blank=True, related_name="transport_tasks")
     driver = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, null=True, blank=True, related_name="driving_tasks")
+    route_plan = models.ForeignKey(RoutePlan, on_delete=models.PROTECT, null=True, blank=True, related_name="stops")
     address = models.CharField(max_length=255)
     address_cep = models.CharField(max_length=8, blank=True, default="")
     complement = models.CharField(max_length=120, blank=True)

@@ -6,7 +6,7 @@
 
 Da reserva à devolução: equipamentos, pessoas e processos conectados.
 
-[Conheça o projeto](#sobre-o-projeto) · [Instale e execute](#primeira-instalação) · [Explore os dados](#o-que-testar) · [Resolva dúvidas](#dúvidas-frequentes)
+[Conheça o projeto](#sobre-o-projeto) · [Instale e execute](#primeira-instalação) · [Explore os dados](#o-que-testar) · [Resolva dúvidas](#dúvidas-frequentes) · [Produção](docs/PRODUCAO.md)
 
 </div>
 
@@ -27,7 +27,8 @@ Instale as ferramentas abaixo no seu computador:
 | Ferramenta | Versão | Para que será utilizada |
 | --- | --- | --- |
 | Python | 3.12 ou superior, compatível com Django 6 | Executar a API do projeto. |
-| Node.js | 22.12 ou superior; também aceita a linha 20 a partir da 20.19 | Instalar as dependências e executar o site. |
+| Node.js | 24 LTS recomendado | Executar o frontend. |
+| pnpm | 11.25.0 | Instalar as dependências com o lockfile. |
 | PostgreSQL | 17 ou 18, com pgAdmin | Armazenar e consultar os dados. |
 
 Confira as instalações de Python e Node.js em um terminal:
@@ -129,15 +130,17 @@ Aguarde a mensagem **Base fictícia pronta**, acompanhada do resumo dos registro
 
 | Clientes | Categorias | Equipamentos com fotos | Veículos | Orçamentos e locações |
 | :---: | :---: | :---: | :---: | :---: |
-| 18 | 12 | 30 | 12 | 26 |
+| 18 | 12 | 35 | 13 | 31 |
 
 A carga também prepara inspeções, ordens de serviço, planos de manutenção, contas a receber, pagamentos fictícios, recibos, 12 campanhas em rascunho, manuais PDF e histórico demonstrativo de IA.
+
+Em **Logística**, selecione o dia seguinte ao da carga. A fila inclui duas entregas liberadas e uma coleta. Uma quarta entrega aguarda inspeção. O roteiro já enviado pode ser aceito com `logistica@pandora.local`. A Strada de placa `PDR0R21` permite testar a ordem das paradas e o limite de carga.
 
 As datas dos cenários são calculadas na primeira carga. Fotos e manuais são gravados automaticamente em `api/media/`. O carregamento não envia e-mails nem consulta serviços externos de IA ou mapas.
 
 > **Banco de demonstração:** utilize uma base dedicada aos testes. O comando exige PostgreSQL local (`localhost`, `127.0.0.1` ou `::1`), `DJANGO_DEBUG=true` e banco chamado `pandora_db` ou com prefixo `test_`.
 
-Você não precisa repetir a carga a cada inicialização. Reexecutá-la não limpa o banco nem reinicia os cenários, e os usuários existentes mantêm suas senhas e permissões. Evite executar o comando antigo `seed_demo`, pois ele redefine os acessos demonstrativos.
+Uma carga basta para iniciar a demonstração. Reexecutá-la cria os registros que estiverem faltando e preserva as senhas, permissões e alterações existentes.
 
 ### 5. Inicie a API
 
@@ -155,9 +158,9 @@ Abra **outro terminal na raiz do projeto** e execute:
 
 ```powershell
 cd frontend
-npm install
-if (-not (Test-Path .env)) { Copy-Item .env.example .env }
-npm run dev
+npm install --global pnpm@11.25.0
+pnpm install --frozen-lockfile
+pnpm dev
 ```
 
 Acesse **http://127.0.0.1:5173** e entre com um dos e-mails demonstrativos e a senha que você definiu na etapa 4. Para conhecer todas as áreas, comece pelo perfil **Administrador**.
@@ -180,7 +183,7 @@ python manage.py runserver
 
 ```powershell
 cd frontend
-npm run dev
+pnpm dev
 ```
 
 Mantenha ambos abertos durante o uso. Para encerrar cada processo, pressione **Ctrl+C** no respectivo terminal.
@@ -221,11 +224,12 @@ Os valores de `api/.env.example` e `frontend/.env.example` atendem ao desenvolvi
 Se o site iniciar em outra porta ou se você acessar o sistema por outro dispositivo, confira os endereços permitidos em `api/.env`:
 
 - `DJANGO_ALLOWED_HOSTS`: nomes ou IPs pelos quais a API será acessada.
-- `CORS_ALLOWED_ORIGINS`: origens autorizadas do site, incluindo protocolo e porta.
+- `CSRF_TRUSTED_ORIGINS`: origens autorizadas a efetuar login e alterações, incluindo protocolo e porta.
+- `CORS_ALLOWED_ORIGINS`: origens do frontend autorizadas ao usar uma API em origem distinta.
 - `FRONTEND_URL`: endereço do site.
 - `BACKEND_PUBLIC_URL`: endereço público da API, sem o sufixo `/api/`.
 
-Em `frontend/.env`, confira também `VITE_API_BASE_URL`, que aponta para a API e inclui `/api/`. Para os endereços deste guia, o valor é `http://127.0.0.1:8000/api`.
+O frontend usa `/api` na mesma origem. Em desenvolvimento, o Vite encaminha essas requisições à API em `http://127.0.0.1:8000`. Defina `PANDORA_API_TARGET` no ambiente do Vite se a API estiver em outro endereço.
 
 </details>
 
@@ -316,6 +320,12 @@ python manage.py seed_realistic_demo
 Depois, reinicie a API. O banco anterior permanece preservado, com as alterações feitas nos seus testes.
 
 </details>
+
+## Produção e testes
+
+A pilha de produção usa Caddy, Gunicorn e PostgreSQL. Consulte o [guia de produção](docs/PRODUCAO.md) para configurar HTTPS, executar migrações, programar rotinas, fazer backup e colocar a aplicação no ar. O [relatório da refatoração](docs/RELATORIO-REFATORACAO.md) descreve as mudanças e a validação desta entrega.
+
+Use `pnpm test` e `pnpm build` na pasta `frontend`. Na pasta `api`, com PostgreSQL disponível e a configuração de desenvolvimento ativa, use `python manage.py test --noinput`.
 
 ## Estrutura do projeto
 

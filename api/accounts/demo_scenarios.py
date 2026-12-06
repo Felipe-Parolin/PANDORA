@@ -12,7 +12,7 @@ from assets.models import Equipment, EquipmentCategory, MediaAsset
 from commercial.models import MarketingCampaign, Payment, PurchaseRecommendation, Receivable
 from commercial.receivables import payment_preview, post_quote_receivable, settle
 from customers.models import Customer
-from logistics.models import Vehicle
+from logistics.models import RoutePlan, TransportTask, Vehicle
 from logistics.services import ensure_transport_task, task_items
 from maintenance.models import MaintenanceActivity, MaintenancePlan, ServiceOrder
 from maintenance.services import generate_due_preventive_orders
@@ -118,9 +118,68 @@ def create_quote(number, customer, lines, status, people, vehicles, transport=Fa
             task.save()
 
 
+def seed_route_scenarios(people, customers, equipment, vehicles, today):
+    """Prepara a fila de amanhã e um roteiro pronto para o motorista aceitar."""
+    day = today + timedelta(days=1)
+    Vehicle.objects.get_or_create(plate="PDR0R21", defaults={
+        "brand": "Fiat", "model": "Strada · Demonstração de carga", "vehicle_type": Vehicle.Type.PICKUP,
+        "capacity_kg": 720, "notes": "[DEMONSTRAÇÃO] Veículo para o roteiro misto.",
+    })
+    scenarios = (
+        ("obra", "EQ-001", "Placa vibratória reversível", 430, "DELIVERY", True),
+        ("engenharia", "EQ-003", "Cortadora de piso industrial", 410, "RETURN", True),
+        ("reforma", "EQ-004", "Martelete de demolição", 30, "DELIVERY", False),
+        ("condominio", "EQ-002", "Betoneira 400 L", 110, "DELIVERY", True),
+        ("pedreiro", "EQ-005", "Gerador portátil", 190, "PUBLISHED", True),
+    )
+    for index, (customer, template_code, label, weight, operation, released) in enumerate(scenarios, 1):
+        number = f"ORC-LOG-{index:03d}"
+        if RentalQuote.objects.filter(number=number).exists():
+            continue
+        original = equipment[template_code]
+        asset, _ = Equipment.objects.get_or_create(internal_code=f"EQ-LOG-{index:03d}", defaults={
+            "name": label, "brand": original.brand, "model": original.model, "serial_number": f"DEMO-LOG-{index:03d}",
+            "category": original.category, "daily_rate": original.daily_rate, "estimated_weight_kg": weight,
+            "technical_details": "[DEMONSTRAÇÃO] Equipamento dedicado ao teste da Logística.",
+        })
+        source = original.media.filter(category=MediaAsset.Category.PHOTO).first()
+        if source and not asset.media.filter(category=MediaAsset.Category.PHOTO).exists():
+            photo = MediaAsset(equipment=asset, name=f"Foto ilustrativa · {label}", category=MediaAsset.Category.PHOTO, uploaded_by=people["admin"])
+            with source.file.open("rb") as file:
+                photo.file.save(f"eq-log-{index:03d}.png", File(file))
+
+        pickup = operation == "RETURN"
+        line = (asset, day - timedelta(days=3), day, "DELIVERED") if pickup else (asset, day, day + timedelta(days=3), "PENDING")
+        create_quote(number, customers[customer], [line], "ACTIVE" if pickup else "APPROVED", people, vehicles, transport=True, ready=released)
+        quote = RentalQuote.objects.get(number=number)
+        if released and not pickup:
+            inspection = quote.inspections.get(equipment=asset, inspection_type="PRE_RENTAL")
+            approve_inspection(inspection, people, at(today, 7))
+        task = quote.transport_tasks.get(leg=TransportTask.Leg.RETURN if pickup else TransportTask.Leg.DELIVERY)
+        reservation_field = "requested_return_at" if pickup else "requested_delivery_at"
+        setattr(quote, reservation_field, None)
+        quote.save(update_fields=(reservation_field,))
+        task.scheduled_at = task.scheduled_end_at = task.vehicle = task.driver = None
+        task.latitude = -22.1757125 + index * 0.004
+        task.longitude = -47.3820152 + index * 0.004
+        task.geocoded_address = task.address
+        if operation == "PUBLISHED":
+            route = RoutePlan.objects.create(
+                vehicle=vehicles["truck"], driver=people["driver"], created_by=people["admin"],
+                starts_at=at(day, 15), ends_at=at(day, 16), source=RoutePlan.Source.RULES,
+                original_schedule={str(task.pk): [None, None]},
+            )
+            task.route_plan = route
+            task.vehicle, task.driver = route.vehicle, route.driver
+            task.scheduled_at, task.scheduled_end_at = route.starts_at, route.ends_at
+            task.trip_reference = f"R-{route.pk:04d}"
+        task.save()
+        refresh_equipment_status(asset)
+
+
 def expand_demo(people, customers, categories, equipment, vehicles, today, stdout):
     from accounts.management.commands.seed_realistic_demo import sample_cpf, sample_cnpj
-    from commercial.views import suggest_models_to_buy
+    from commercial.purchases import suggest_models
 
     for index in range(6, 19):
         company = index % 2 == 0
@@ -205,8 +264,30 @@ def expand_demo(people, customers, categories, equipment, vehicles, today, stdou
         quote_items=RentalItem.objects.filter(equipment__category=category).exclude(quote__status__in=["CANCELLED","EXPIRED"])
         orders=ServiceOrder.objects.filter(equipment__category=category).exclude(status="CANCELLED")
         assets=Equipment.objects.filter(category=category)
-        models=suggest_models_to_buy(category.pk,quote_items,orders,[],limit=3)
-        PurchaseRecommendation.objects.get_or_create(category=category,rationale=f"[DEMONSTRAÇÃO] Reforço de {category.name} com base nos pedidos fictícios registrados.",defaults={"priority":"HIGH" if index%2 else "MEDIUM","current_total":assets.count(),"current_available":assets.filter(status="AVAILABLE").count(),"demand_events":quote_items.values("quote_id").distinct().count(),"maintenance_orders":orders.count(),"suggested_quantity":2,"evidence":{"suggested_equipment":models,"lost_requests":3,"lost_units":6,"lost_customers":3,"limitations":"Base fictícia. Não representa recomendação real de investimento."}})
+        models = suggest_models(assets, quote_items, orders, [])
+        rationale = f"[DEMONSTRAÇÃO] Reforço de {category.name} com base nos pedidos fictícios registrados."
+        if PurchaseRecommendation.objects.filter(category=category, rationale=rationale).exists():
+            continue
+        PurchaseRecommendation.objects.get_or_create(
+            category=category,
+            status=PurchaseRecommendation.Status.PENDING,
+            defaults={
+                "rationale": rationale,
+                "priority": "HIGH" if index % 2 else "MEDIUM",
+                "current_total": assets.count(),
+                "current_available": assets.filter(status="AVAILABLE").count(),
+                "demand_events": quote_items.values("quote_id").distinct().count(),
+                "maintenance_orders": orders.count(),
+                "suggested_quantity": 2,
+                "evidence": {
+                    "suggested_equipment": models,
+                    "lost_requests": 3,
+                    "lost_units": 6,
+                    "lost_customers": 3,
+                    "limitations": "Base fictícia. Não representa recomendação real de investimento.",
+                },
+            },
+        )
     for quote in RentalQuote.objects.filter(number__in=["ORC-CEN-004","ORC-CEN-007","ORC-CEN-008"]):
         for kind in ("QUOTE","DELIVERY","RETURN"):
             if kind=="RETURN" and not quote.items.filter(returned_at__isnull=False).exists():

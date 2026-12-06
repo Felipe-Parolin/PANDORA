@@ -12,12 +12,22 @@ import { api, apiError, can, money, rows, fetchAll } from '../services/api'
 const receivablesPanel = ref(null)
 const tab = ref(can('rentals.view') ? 'billing' : can('commercial.receivables.view') ? 'receivables' : can('assets.view') ? 'purchases' : 'campaigns')
 const loading = ref(false)
-const purchaseSearch = ref(''), purchaseStatus = ref(''), purchasePriority = ref(''), purchaseOrdering = ref('-created')
-const selectedRecommendation = ref(null), decision = ref(null), decisionNote = ref(''), decisionError = ref(''), decisionBusy = ref(false)
-const purchaseSortOptions = [['-created','Mais recentes'],['created','Mais antigos'],['category','Categoria A–Z'],['-quantity','Mais unidades']]
-const purchaseStatusLabels = {PENDING:'Pendente',APPROVED:'Aprovada',REJECTED:'Rejeitada',ACQUIRED:'Adquirida'}
-const filteredRecommendations = computed(()=>sortRecords(recommendations.value.filter(item=>matchesSearch(purchaseSearch.value,item.category_name,item.rationale,...suggestedModels(item).map(model=>model.name))&&(!purchaseStatus.value||item.status===purchaseStatus.value)&&(!purchasePriority.value||item.priority===purchasePriority.value)),purchaseOrdering.value,{created:item=>dateValue(item.created_at),category:item=>item.category_name,quantity:item=>item.suggested_quantity}))
-function clearPurchaseFilters(){purchaseSearch.value='';purchaseStatus.value='';purchasePriority.value='';purchaseOrdering.value='-created'}
+const purchaseSearch = ref('')
+const purchaseStatus = ref('')
+const purchasePriority = ref('')
+const purchaseOrdering = ref('-created')
+const selectedRecommendation = ref(null)
+const decision = ref(null)
+const decisionNote = ref('')
+const decisionError = ref('')
+const decisionBusy = ref(false)
+const purchaseSortOptions = [
+  ['-created', 'Mais recentes'],
+  ['created', 'Mais antigos'],
+  ['category', 'Categoria A–Z'],
+  ['-quantity', 'Mais unidades'],
+]
+const purchaseStatusLabels = { PENDING: 'Pendente', APPROVED: 'Aprovada', REJECTED: 'Rejeitada', ACQUIRED: 'Adquirida' }
 const error = ref(''), campaignError = ref('')
 const startDate = ref('')
 const endDate = ref('')
@@ -34,8 +44,38 @@ const brl = value => Number(value || 0).toLocaleString('pt-BR', { style: 'curren
 const suggestedModels = item => item.evidence?.suggested_equipment || []
 const modelLabel = m => [m.brand, m.model].filter(Boolean).join(' · ')
 const days1 = value => Number(value || 0).toLocaleString('pt-BR', { maximumFractionDigits: 1 })
-// A "Ruptura" já aparece no alerta vermelho; não repete a mesma frase no texto.
-const rationaleText = item => (item.rationale || '').split(/(?<=\.)\s+(?=[A-ZÀ-Ú0-9])/).filter(part => !(item.evidence?.lost_requests && part.startsWith('Ruptura:'))).join(' ').trim()
+
+const filteredRecommendations = computed(() => {
+  const filtered = recommendations.value.filter(item => {
+    const modelNames = suggestedModels(item).map(model => model.name)
+    return matchesSearch(purchaseSearch.value, item.category_name, item.rationale, ...modelNames)
+      && (!purchaseStatus.value || item.status === purchaseStatus.value)
+      && (!purchasePriority.value || item.priority === purchasePriority.value)
+  })
+  return sortRecords(filtered, purchaseOrdering.value, {
+    created: item => dateValue(item.created_at),
+    category: item => item.category_name,
+    quantity: item => item.suggested_quantity,
+  })
+})
+
+function clearPurchaseFilters() {
+  purchaseSearch.value = ''
+  purchaseStatus.value = ''
+  purchasePriority.value = ''
+  purchaseOrdering.value = '-created'
+}
+
+function rationaleText(item) {
+  const text = item.rationale || ''
+  if (!item.evidence?.lost_requests) return text.trim()
+
+  // Sugestões antigas armazenam dados da ruptura dentro da justificativa.
+  return text.split(/(?<=\.)\s+(?=[A-ZÀ-Ú0-9])/)
+    .filter(sentence => !sentence.startsWith('Ruptura:'))
+    .join(' ')
+    .trim()
+}
 const campaigns = ref([])
 const customers = ref([])
 const selectedCustomers = ref([])
@@ -73,7 +113,13 @@ async function loadBilling() {
 }
 async function applyBillingFilters(){loading.value=true;error.value='';try{await loadBilling()}catch(event){error.value=apiError(event)}finally{loading.value=false}}
 async function loadCategories() { categories.value = rows((await fetchAll('/categories/')).data) }
-async function loadRecommendations() { recommendations.value = rows((await fetchAll('/purchase-recommendations/')).data); if(selectedRecommendation.value) selectedRecommendation.value=recommendations.value.find(item=>item.id===selectedRecommendation.value.id)||null }
+async function loadRecommendations() {
+  recommendations.value = rows((await fetchAll('/purchase-recommendations/')).data)
+  if (selectedRecommendation.value) {
+    const selectedId = selectedRecommendation.value.id
+    selectedRecommendation.value = recommendations.value.find(item => item.id === selectedId) ?? null
+  }
+}
 async function loadCampaigns() { campaigns.value = rows((await fetchAll('/marketing-campaigns/')).data) }
 async function loadCustomers() { customers.value = rows((await fetchAll('/customers/')).data) }
 async function loadAll() {
@@ -90,22 +136,39 @@ async function loadAll() {
   finally { loading.value = false }
 }
 async function analyzePurchases() {
-  loading.value = true; error.value = ''
+  loading.value = true
+  error.value = ''
   try {
-    const { data } = await api.post('/purchase-recommendations/analyze/')
+    // A análise pode aguardar duas tentativas do provedor antes de usar os dados locais.
+    const { data } = await api.post('/purchase-recommendations/analyze/', {}, { timeout: 70000 })
     lostWithoutCategory.value = data.lost_without_category || 0
     await loadRecommendations()
+  } catch (requestError) {
+    error.value = apiError(requestError)
+  } finally {
+    loading.value = false
   }
-  catch (e) { error.value = apiError(e) }
-  finally { loading.value = false }
 }
-function decide(item,status) { decision.value={item,status};decisionNote.value='';decisionError.value='' }
+function decide(item, status) {
+  decision.value = { item, status }
+  decisionNote.value = ''
+  decisionError.value = ''
+}
+
 async function confirmDecision() {
-  if(decisionBusy.value)return
-  decisionBusy.value=true;decisionError.value=''
-  try { await api.post(`/purchase-recommendations/${decision.value.item.id}/decision/`,{status:decision.value.status,note:decisionNote.value});decision.value=null;await loadRecommendations() }
-  catch(event) { decisionError.value=apiError(event) }
-  finally { decisionBusy.value=false }
+  if (decisionBusy.value || !decision.value) return
+  decisionBusy.value = true
+  decisionError.value = ''
+  try {
+    const { item, status } = decision.value
+    await api.post(`/purchase-recommendations/${item.id}/decision/`, { status, note: decisionNote.value })
+    decision.value = null
+    await loadRecommendations()
+  } catch (requestError) {
+    decisionError.value = apiError(requestError)
+  } finally {
+    decisionBusy.value = false
+  }
 }
 function insertCampaignImage() {
   const url = campaignImageUrl.value.trim()
@@ -255,9 +318,25 @@ const { page: recipientPage, items: recipientRows } = usePagination(filteredReci
             <div><dt>Indisponibilidade</dt><dd>{{ days1(item.unavailable_days) }}<small>dias</small></dd></div>
           </dl>
 
-          <p v-if="item.evidence?.lost_requests" class="purchase-lost"><AlertTriangle :size="16"/><span><strong>Ruptura:</strong> {{ item.evidence.lost_requests }} pedido(s) não atendido(s) · {{ item.evidence.lost_units }} unidade(s) · {{ item.evidence.lost_customers }} cliente(s)<template v-if="item.evidence.lost_revenue"> · <b>{{ brl(item.evidence.lost_revenue) }}</b> em receita perdida</template><template v-if="item.evidence.lost_requested_items?.length"> · Pedido: {{ item.evidence.lost_requested_items.join(', ') }}</template></span></p>
+          <p v-if="item.evidence?.lost_requests" class="purchase-lost">
+            <AlertTriangle :size="16" />
+            <span>
+              <strong>Pedidos não atendidos</strong> {{ item.evidence.lost_requests }} pedido(s) ·
+              {{ item.evidence.lost_units }} unidade(s) · {{ item.evidence.lost_customers }} cliente(s)
+              <template v-if="item.evidence.lost_revenue">
+                · <b>{{ brl(item.evidence.lost_revenue) }}</b> de receita bruta potencial
+              </template>
+              <template v-if="item.evidence.lost_requested_items?.length">
+                · Itens solicitados: {{ item.evidence.lost_requested_items.join(', ') }}
+              </template>
+            </span>
+          </p>
 
           <p v-if="rationaleText(item)" class="purchase-reason">{{ rationaleText(item) }}</p>
+          <div v-if="item.evidence?.ai_analysis" class="purchase-reason">
+            <strong>Observação da IA</strong>
+            <p>{{ item.evidence.ai_analysis }}</p>
+          </div>
 
           <details class="purchase-evidence">
             <summary>Ver evidências e limitações</summary>
@@ -268,6 +347,9 @@ const { page: recipientPage, items: recipientRows } = usePagination(filteredReci
               <div><dt>Ocupação atual</dt><dd>{{ formatPercent(item.evidence?.utilization_percent) }}</dd></div>
               <div><dt>Solicitações/itens</dt><dd>{{ item.evidence?.requested_equipment_items ?? '—' }}</dd></div>
             </dl>
+            <p v-if="item.evidence?.lost_missing_rates">
+              A estimativa de receita exclui {{ item.evidence.lost_missing_rates }} pedido(s) sem diária registrada.
+            </p>
             <p>{{ item.evidence?.limitations || 'A análise utiliza os registros disponíveis e não estima solicitações recusadas que não tenham sido registradas.' }}</p>
           </details>
 

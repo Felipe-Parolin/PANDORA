@@ -10,7 +10,7 @@ from decimal import Decimal
 from django.utils import timezone
 
 from .geo import ensure_task_coordinates, origin_point
-from .services import task_items
+from .services import cargo_profile, task_items
 from .models import TransportTask
 
 MORNING, AFTERNOON = "MORNING", "AFTERNOON"
@@ -48,6 +48,8 @@ def serialize_stop(task, can_view_phone=False, geocode=True):
         "address": task.address, "complement": task.complement, "notes": task.notes,
         "latitude": coords[0] if coords else None, "longitude": coords[1] if coords else None,
         "vehicle": task.vehicle_id, "vehicle_plate": task.vehicle.plate if task.vehicle else "",
+        "route_plan": task.route_plan_id, "trip_reference": task.trip_reference,
+        "route_accepted": bool(task.route_plan_id and task.route_plan.accepted_at),
         "driver_name": task.driver.full_name if task.driver else "",
         "weight_kg": float(total), "items_without_weight": missing, "items": items,
     }
@@ -55,11 +57,7 @@ def serialize_stop(task, can_view_phone=False, geocode=True):
 
 def _load_profile(stops, capacity):
     """Simula a carga a bordo: sai do depósito com o que será entregue; entrega descarrega, retirada carrega."""
-    initial = sum(s["weight_kg"] for s in stops if s["leg"] == TransportTask.Leg.DELIVERY)
-    load = peak = initial
-    for stop in stops:
-        load += -stop["weight_kg"] if stop["leg"] == TransportTask.Leg.DELIVERY else stop["weight_kg"]
-        peak = max(peak, load)
+    initial, peak, load = cargo_profile([(stop["leg"], stop["weight_kg"]) for stop in stops])
     delivery = initial
     pickup = sum(s["weight_kg"] for s in stops if s["leg"] == TransportTask.Leg.RETURN)
     return {
@@ -76,7 +74,7 @@ def _load_profile(stops, capacity):
 
 def build_day_plan(queryset, day, can_view_phone=False, geocode=True):
     tasks = list(queryset.filter(scheduled_at__date=day).exclude(status=TransportTask.Status.CANCELLED)
-                 .select_related("quote__customer", "vehicle", "driver")
+                 .select_related("quote__customer", "vehicle", "driver", "route_plan")
                  .prefetch_related("quote__items__equipment", "rental_items__equipment").order_by("scheduled_at", "load_sequence", "pk"))
     # Geocodifica todas as paradas de uma vez (1 consulta/s). O que for resolvido fica salvo; se estourar o tempo, o restante
     # é concluído na próxima consulta — o painel repete a chamada sozinho até todas as paradas terem ponto no mapa.

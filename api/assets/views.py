@@ -1,15 +1,16 @@
 from io import BytesIO
-from pathlib import Path
+from uuid import UUID
 
 import qrcode
 from django.conf import settings
 from django.db.models import Count, Q
-from django.http import FileResponse, HttpResponse
+from django.http import HttpResponse
 from rest_framework.decorators import action
 from rest_framework.response import Response
 from rest_framework.viewsets import ModelViewSet
 
 from accounts.permissions import ACLPermission
+from .downloads import private_file_response
 from .models import Equipment, EquipmentCategory, MediaAsset
 from .serializers import EquipmentCategorySerializer, EquipmentSerializer, MediaAssetSerializer
 
@@ -55,9 +56,8 @@ class EquipmentViewSet(ModelViewSet):
                 | Q(serial_number__icontains=search) | Q(brand__icontains=search)
                 | Q(model__icontains=search)
             )
-            import uuid
             try:
-                search_filter |= Q(qr_code_token=uuid.UUID(search))
+                search_filter |= Q(qr_code_token=UUID(search))
             except (ValueError, TypeError, AttributeError):
                 pass
             queryset = queryset.filter(search_filter)
@@ -72,32 +72,18 @@ class EquipmentViewSet(ModelViewSet):
                 raise ValidationError({"period": "Informe data inicial e final válidas."})
             if end < start:
                 raise ValidationError({"period": "A data final deve ser igual ou posterior à inicial."})
-            from rentals.models import RentalItem, RentalQuote
-            from maintenance.models import ServiceOrder, MaintenancePlan
             from django.db.models import Exists, OuterRef
-            from maintenance.services import maintenance_alert_status
-            rental_conflict = RentalItem.objects.filter(
-                equipment_id=OuterRef("pk"),
-                quote__status__in=(RentalQuote.Status.APPROVED, RentalQuote.Status.ACTIVE, RentalQuote.Status.RETURNED),
-                quote__start_date__lte=end, quote__end_date__gte=start,
+            from rentals.services import (
+                UNAVAILABLE_STATUSES, blocking_service_orders, critical_equipment_ids, rental_conflicts, scheduled_maintenance,
             )
-            open_order = ServiceOrder.objects.filter(equipment_id=OuterRef("pk")).exclude(
-                status__in=(ServiceOrder.Status.COMPLETED, ServiceOrder.Status.CANCELLED)
+
+            equipment_ref = {"equipment_id": OuterRef("pk")}
+            queryset = queryset.exclude(status__in=UNAVAILABLE_STATUSES).filter(
+                ~Exists(rental_conflicts(start, end).filter(**equipment_ref)),
+                ~Exists(blocking_service_orders().filter(**equipment_ref)),
+                ~Exists(scheduled_maintenance(start, end).filter(**equipment_ref)),
             )
-            critical_plans = MaintenancePlan.objects.filter(
-                equipment_id__in=queryset.values("pk"), active=True,
-                criticality=MaintenancePlan.Criticality.CRITICAL,
-            ).select_related("equipment")
-            critical_blocked_ids = [
-                plan.equipment_id for plan in critical_plans
-                if maintenance_alert_status(plan) == "CRITICAL"
-            ]
-            queryset = queryset.annotate(
-                _rental_conflict=Exists(rental_conflict),
-                _open_order=Exists(open_order),
-            ).exclude(
-                status__in=(Equipment.Status.MAINTENANCE, Equipment.Status.INSPECTION, Equipment.Status.INACTIVE),
-            ).exclude(_rental_conflict=True).exclude(_open_order=True).exclude(pk__in=critical_blocked_ids)
+            queryset = queryset.exclude(pk__in=critical_equipment_ids(queryset.values("pk")))
         ordering = params.get("ordering", "internal_code")
         allowed_ordering = {
             "name": "name", "-name": "-name", "category": "category__name",
@@ -122,6 +108,10 @@ class EquipmentViewSet(ModelViewSet):
             "rental_items": list(equipment.rental_items.values("quote_id", "quote__number", "quote__status", "quote__start_date", "quote__end_date")),
         })
 
+    @action(detail=True, methods=["get"], acl_view=("assets.view", "rentals.view"))
+    def photo(self, request, pk=None):
+        return private_file_response(self.get_object().primary_photo())
+
     @action(detail=True, methods=["get"], url_path="qr-code")
     def qr_code(self, request, pk=None):
         equipment = self.get_object()
@@ -138,7 +128,7 @@ class EquipmentViewSet(ModelViewSet):
     def resolve_qr(self, request):
         token = request.query_params.get("token")
         try:
-            equipment = self.get_queryset().get(qr_code_token=token)
+            equipment = self.get_queryset().get(qr_code_token=UUID(token or ""))
         except (Equipment.DoesNotExist, ValueError, TypeError):
             return Response({"detail": "QR Code inválido ou equipamento não encontrado."}, status=404)
         return Response(self.get_serializer(equipment).data)
@@ -156,21 +146,7 @@ class MediaAssetViewSet(ModelViewSet):
 
     @action(detail=True, methods=["get"], url_path="content")
     def content(self, request, pk=None):
-        asset = self.get_object()
-        if not asset.file:
-            return Response({"detail": "Arquivo não encontrado."}, status=404)
-        filename = Path(asset.file.name).name
-        extension = Path(filename).suffix.lower()
-        inline_types = {".pdf": "application/pdf", ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp"}
-        try:
-            stream = asset.file.open("rb")
-        except (FileNotFoundError, OSError):
-            return Response({"detail": "O arquivo não está disponível no armazenamento."}, status=404)
-        response = FileResponse(stream, as_attachment=request.query_params.get("download") == "1" or extension not in inline_types,
-                                filename=filename, content_type=inline_types.get(extension, "application/octet-stream"))
-        response["Cache-Control"] = "private, no-store"
-        response["X-Content-Type-Options"] = "nosniff"
-        return response
+        return private_file_response(self.get_object(), download=request.query_params.get("download") == "1")
 
     def get_queryset(self):
         queryset = super().get_queryset()

@@ -1,6 +1,5 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { spawnSync } from 'node:child_process'
 import { formatTaxId, formatPhone, formatPlate, formatCep, formatNumber, formatPercent, formatDate, rentalStatusLabel, transportStatusLabel } from '../src/services/formatters.js'
 import { matchesSearch } from '../src/services/listFilters.js'
 
@@ -29,15 +28,13 @@ test('exibição: números, percentuais e ausências seguem o padrão brasileiro
   assert.equal(formatNumber('inválido'),'—');assert.equal(formatPercent('inválido'),'—')
 })
 
-test('exibição: datas sem horário preservam o dia em diferentes fusos e instantes respeitam Brasília',()=>{
-  const path=new URL('../src/services/formatters.js',import.meta.url).href
-  for(const timezone of ['UTC','America/Sao_Paulo','Pacific/Auckland']){
-    const result=spawnSync(process.execPath,['--input-type=module','-e',`import {formatDate} from ${JSON.stringify(path)};console.log(formatDate('2026-11-02'))`],{env:{...process.env,TZ:timezone},encoding:'utf8'})
-    assert.equal(result.status,0,result.stderr);assert.equal(result.stdout.trim(),'02/11/2026')
+test('exibição: datas civis preservam o dia e instantes usam Brasília', () => {
+  for (const timeZone of ['UTC', 'America/Sao_Paulo', 'Pacific/Auckland']) {
+    assert.equal(formatDate('2026-11-02', { timeZone }), '02/11/2026')
   }
-  const result=spawnSync(process.execPath,['--input-type=module','-e',`import {formatDate} from ${JSON.stringify(path)};console.log(formatDate('2026-11-03T00:30:00Z'))`],{env:{...process.env,TZ:'America/Sao_Paulo'},encoding:'utf8'})
-  assert.equal(result.status,0,result.stderr);assert.equal(result.stdout.trim(),'02/11/2026')
-  assert.equal(formatDate('inválido'),'—')
+  assert.equal(formatDate('2026-11-03T00:30:00Z'), '02/11/2026')
+  assert.equal(formatDate('2026-11-03T00:30:00Z', { timeZone: 'UTC' }), '03/11/2026')
+  assert.equal(formatDate('inválido'), '—')
 })
 
 test('busca: encontra os mesmos cadastros com ou sem a pontuação da máscara',()=>{

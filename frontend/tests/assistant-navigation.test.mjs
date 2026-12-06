@@ -27,11 +27,16 @@ test('assistente: histórico filtra e ordena todos os registros antes de paginar
   assert.equal(state.filteredHistory.length, 6)
 })
 
-test('logística: link de uma viagem filtra o registro exato sem alterar os dados', async t => {
-  const { state } = mountView(t, 'LogisticsView'); await flush()
-  state.trips = [{ id: 1, status: 'PLANNED', quote_number: 'ORC-1' }, { id: 2, status: 'PLANNED', quote_number: 'ORC-1' }]
+test('logística: links existentes abrem a consulta dentro da página unificada', async t => {
+  const { state } = mountView(t, 'LogisticsView')
+  await flush()
   state.route.query.trip = '2'
-  assert.deepEqual(state.visibleTrips.map(item => item.id), [2])
+  assert.deepEqual(state.transportContext, { trip: '2' })
   state.route.query.trip = undefined
-  assert.equal(state.visibleTrips.length, 2)
+  state.route.query.tab = 'dayplan'
+  state.route.query.date = '2026-11-04'
+  await flush()
+  assert.equal(state.mapOpen, true)
+  assert.equal(state.day, '2026-11-04')
+  assert.equal(state.transportContext, null)
 })

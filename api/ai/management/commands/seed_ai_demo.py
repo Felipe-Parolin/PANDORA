@@ -1,5 +1,6 @@
 from datetime import timedelta
 
+from django.conf import settings
 from django.core.files.base import ContentFile
 from django.core.management.base import BaseCommand, CommandError
 from django.utils import timezone
@@ -50,11 +51,13 @@ class Command(BaseCommand):
     help = "Cria histórico técnico e manuais PDF fictícios para demonstrar a IA (idempotente)."
 
     def handle(self, *args, **options):
+        if not settings.DEBUG:
+            raise CommandError("Os dados de demonstração exigem o ambiente de desenvolvimento.")
         admin = User.objects.filter(is_superuser=True).first() or User.objects.filter(role=User.Role.ADMIN).first()
         technician = User.objects.filter(role=User.Role.MAINTENANCE).first() or admin
         equipment = {e.internal_code: e for e in Equipment.objects.all()}
         if not equipment or admin is None:
-            raise CommandError("Execute antes `seed_demo` ou `seed_realistic_demo` para criar usuários e equipamentos.")
+            raise CommandError("Execute antes `seed_realistic_demo` para criar usuários e equipamentos.")
         manuals = orders = 0
         for code, (title, sections) in MANUALS.items():
             item = equipment.get(code)

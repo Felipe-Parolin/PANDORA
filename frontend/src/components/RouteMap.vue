@@ -3,6 +3,7 @@
 import { nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import L from 'leaflet'
 import 'leaflet/dist/leaflet.css'
+import { api } from '../services/api'
 
 const props = defineProps({
   origin: { type: Object, default: null },
@@ -15,7 +16,7 @@ const props = defineProps({
 const el = ref(null)
 let map = null
 let layer = null
-let drawToken = 0
+let routingRequest
 let resizeObserver = null
 let lastBounds = []
 const markersById = new Map()
@@ -24,9 +25,12 @@ const text = (tag, value, style = '') => { const node = document.createElement(t
 
 function badge(content, color, square = false) {
   const wide = String(content).length > 2
+  const label = text('span', content)
+  label.className = `route-marker${square ? ' square' : ''}${wide ? ' wide' : ''}`
+  label.style.backgroundColor = color
   return L.divIcon({
     className: 'route-marker-wrap',
-    html: `<span class="route-marker${square ? ' square' : ''}${wide ? ' wide' : ''}" style="background:${color}">${content}</span>`,
+    html: label,
     iconSize: wide ? [44, 28] : [30, 30], iconAnchor: wide ? [22, 14] : [15, 15], popupAnchor: [0, -14],
   })
 }
@@ -49,18 +53,16 @@ function groupPopup(entries) {
   return box
 }
 
-async function roadGeometry(points, token) {
-  // Rota viária pelo OSRM público; se falhar, mantém a linha reta tracejada.
-  if (points.length < 2) return null
-  const path = points.map(([lat, lng]) => `${lng},${lat}`).join(';')
+async function roadGeometry(points, signal) {
+  if (points.length > 60) return null
   try {
-    const response = await fetch(`https://router.project-osrm.org/route/v1/driving/${path}?overview=full&geometries=geojson`)
-    if (!response.ok) return null
-    const data = await response.json()
-    if (token !== drawToken) return null
-    const coords = data?.routes?.[0]?.geometry?.coordinates
-    return coords?.length ? coords.map(([lng, lat]) => [lat, lng]) : null
-  } catch { return null }
+    const { data } = await api.post('/logistics/route-geometry/', { points }, {
+      signal, timeout: 12000, silentNotification: true,
+    })
+    return data.coordinates?.length > 1 ? data.coordinates : null
+  } catch {
+    return null
+  }
 }
 
 // Enquadra o mapa de forma que TODOS os pontos (depósito e paradas) fiquem visíveis de uma vez.
@@ -74,7 +76,9 @@ defineExpose({ fit })
 
 async function draw() {
   if (!map) return
-  const token = ++drawToken
+  routingRequest?.abort()
+  routingRequest = new AbortController()
+  const { signal } = routingRequest
   layer.clearLayers()
   markersById.clear()
   const bounds = []
@@ -118,8 +122,8 @@ async function draw() {
     if (origin && route.loop !== false) line.push(origin)
     if (line.length < 2) continue
     const dashed = L.polyline(line, { color: route.color, weight: 4, opacity: .55, dashArray: '6 8' }).addTo(layer)
-    jobs.push(roadGeometry(line, token).then(geometry => {
-      if (geometry && token === drawToken) { layer.removeLayer(dashed); L.polyline(geometry, { color: route.color, weight: 5, opacity: .85 }).addTo(layer) }
+    jobs.push(roadGeometry(line, signal).then(geometry => {
+      if (geometry && !signal.aborted) { layer.removeLayer(dashed); L.polyline(geometry, { color: route.color, weight: 5, opacity: .85 }).addTo(layer) }
     }))
   }
   lastBounds = bounds
@@ -137,7 +141,7 @@ onMounted(async () => {
   // Se o contêiner mudar de tamanho depois (layout, abas), reenquadra para não deixar pontos fora da área visível.
   if (typeof ResizeObserver !== 'undefined') { resizeObserver = new ResizeObserver(() => fit()); resizeObserver.observe(el.value) }
 })
-onBeforeUnmount(() => { drawToken++; resizeObserver?.disconnect(); map?.remove(); map = null })
+onBeforeUnmount(() => { routingRequest?.abort(); resizeObserver?.disconnect(); map?.remove(); map = null })
 watch(() => [props.origin, props.routes], () => { nextTick(() => { map?.invalidateSize(); draw() }) }, { deep: true })
 watch(() => props.focus, id => {
   const marker = markersById.get(String(id))

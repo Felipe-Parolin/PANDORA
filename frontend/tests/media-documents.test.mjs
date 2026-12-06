@@ -42,35 +42,50 @@ test('mídias da OS: consulta e upload usam o vínculo com o atendimento', async
   assert.equal(bodies[0].has('equipment'), false)
 })
 
-test('inspeção integrada: salva andamento antes do checklist e aguarda a atualização da OS', async t => {
+const inspectionOrder = { id: 8, rental_inspection: 7, maintenance_type: 'PRE_RENTAL' }
+const pendingInspection = {
+  id: 7, quote: 3, quote_status: 'APPROVED', item_stage: 'PENDING', equipment: 1,
+  result: 'PENDING', condition: 'GOOD', observations: '', critical_impediment: false,
+  checklist: [{ id: '1', label: 'Testar', status: 'PENDING', notes: '' }],
+}
+
+test('inspeção direta salva somente o checklist e atualiza a OS', async t => {
   const sequence = []
-  const item = { id: 7, equipment: 1, result: 'PENDING', condition: 'GOOD', observations: '', critical_impediment: false, checklist: [{ id: '1', label: 'Testar', status: 'PENDING', notes: '' }] }
   const mounted = mount('RentalInspectionModal', {
-    quote: { id: 3, status: 'APPROVED' }, type: 'PRE_RENTAL', initialId: 7, embedded: true,
-    beforeSave: async () => { sequence.push('andamento'); return true },
-    afterSave: async () => { await flush(); sequence.push('OS atualizada') },
+    order: inspectionOrder,
+    refreshOrder: async id => { sequence.push(`OS atualizada: ${id}`) },
   }, services({
-    get: async url => ({ data: url === '/rental-inspections/' ? [structuredClone(item)] : [] }),
-    patch: async (url, data) => { sequence.push(url); Object.assign(item, JSON.parse(JSON.stringify(data))) },
+    get: async url => ({ data: url === '/rental-inspections/7/' ? structuredClone(pendingInspection) : [] }),
+    patch: async (url, data) => {
+      sequence.push(url)
+      return { data: { ...structuredClone(pendingInspection), ...data } }
+    },
   }))
-  t.after(mounted.unmount); await flush()
-  assert.equal(mounted.state.hasChanges, false)
-  mounted.state.selected.checklist[0].status = 'OK'; mounted.state.selected.result = 'APPROVED'
-  assert.equal(mounted.state.hasChanges, true)
-  assert.equal(await mounted.state.save(), true)
-  assert.deepEqual(sequence, ['andamento', '/rental-inspections/7/', 'OS atualizada'])
-  assert.equal(mounted.state.hasChanges, false)
+  t.after(mounted.unmount)
+  await flush()
+  assert.equal(mounted.state.editable, true)
+  mounted.state.inspection.checklist[0].status = 'OK'
+  mounted.state.inspection.result = 'APPROVED'
+  await mounted.state.save()
+  await mounted.state.save()
+  assert.deepEqual(sequence, ['/rental-inspections/7/', 'OS atualizada: 8'])
 })
 
-test('inspeção integrada: falha ao salvar o andamento impede o envio do checklist', async t => {
-  let patches = 0
-  const mounted = mount('RentalInspectionModal', { quote: { id: 3, status: 'APPROVED' }, type: 'PRE_RENTAL', initialId: 7, embedded: true, beforeSave: async () => false }, services({
-    get: async url => ({ data: url === '/rental-inspections/' ? [{ id: 7, checklist: [], result: 'PENDING' }] : [] }),
-    patch: async () => { patches++ },
+test('erro de validação mantém o checklist aberto com as alterações para correção', async t => {
+  const mounted = mount('RentalInspectionModal', {
+    order: inspectionOrder,
+    refreshOrder: async () => assert.fail('A OS só pode ser atualizada após o checklist ser aceito'),
+  }, services({
+    get: async url => ({ data: url === '/rental-inspections/7/' ? structuredClone(pendingInspection) : [] }),
+    patch: async () => { throw new Error('Confira todos os itens.') },
   }))
-  t.after(mounted.unmount); await flush()
-  assert.equal(await mounted.state.save(), false)
-  assert.equal(patches, 0)
+  t.after(mounted.unmount)
+  await flush()
+  mounted.state.inspection.result = 'APPROVED'
+  await mounted.state.save()
+  assert.equal(mounted.state.inspection.result, 'APPROVED')
+  assert.equal(mounted.state.error, 'Falha de conexão')
+  assert.equal(mounted.state.busy, false)
 })
 
 function blobMocks(t) {

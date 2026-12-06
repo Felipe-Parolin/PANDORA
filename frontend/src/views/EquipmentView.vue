@@ -123,7 +123,11 @@ async function resolveScan() {
     search.value = data.internal_code
     await openQr(data)
   } catch (e) { error.value = apiError(e) }
-  finally { router.replace({ path: '/equipamentos' }) }
+  finally {
+    const query = { ...route.query }
+    delete query.qr
+    router.replace({ query })
+  }
 }
 onMounted(async () => {
   // Dashboard shortcuts preserve the operational context in the target list.
